@@ -6,7 +6,8 @@ const db = require('../db');
 const router = express.Router();
 const JWT_SECRET = process.env.JWT_SECRET || 'borrowease_secret_key_2026';
 
-// Helper that works whether db.query returns a promise or uses a callback
+const STRONG_PASSWORD_REGEX = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d).{8,}$/;
+
 function queryDb(sql, params = []) {
   return new Promise((resolve, reject) => {
     if (typeof db.promise === 'function') {
@@ -30,33 +31,54 @@ function queryDb(sql, params = []) {
 
 // POST /api/auth/register — creates a borrower account by default
 router.post('/register', async (req, res) => {
-  const { full_name, email, password } = req.body;
+  const { full_name, student_id, email, password, confirm_password } = req.body;
 
-  if (!full_name || !email || !password) {
-    return res.status(400).json({ message: 'Full name, email, and password are required.' });
+  if (!full_name || !student_id || !email || !password) {
+    return res
+      .status(400)
+      .json({ message: 'Full name, ID number, email, and password are required.' });
   }
-  if (password.length < 6) {
-    return res.status(400).json({ message: 'Password must be at least 6 characters.' });
+
+  const cleanName = full_name.trim();
+  const cleanId = String(student_id).trim();
+  const cleanEmail = email.trim().toLowerCase();
+
+  if (cleanId.length < 3) {
+    return res.status(400).json({ message: 'Please enter a valid school ID number.' });
+  }
+
+  if (!STRONG_PASSWORD_REGEX.test(password)) {
+    return res.status(400).json({
+      message:
+        'Password must be at least 8 characters and include an uppercase letter, lowercase letter, and number.',
+    });
+  }
+
+  if (confirm_password !== undefined && password !== confirm_password) {
+    return res.status(400).json({ message: 'Passwords do not match.' });
   }
 
   try {
-    const cleanName = full_name.trim();
-    const cleanEmail = email.trim().toLowerCase();
-
-    const existing = await queryDb('SELECT id FROM users WHERE email = ?', [cleanEmail]);
-    if (existing.length > 0) {
+    const existingEmail = await queryDb('SELECT id FROM users WHERE email = ?', [cleanEmail]);
+    if (existingEmail.length > 0) {
       return res.status(409).json({ message: 'An account with this email already exists.' });
+    }
+
+    const existingId = await queryDb('SELECT id FROM users WHERE student_id = ?', [cleanId]);
+    if (existingId.length > 0) {
+      return res.status(409).json({ message: 'This ID number is already registered.' });
     }
 
     const password_hash = await bcrypt.hash(password, 10);
     const result = await queryDb(
-      'INSERT INTO users (full_name, email, password_hash, role) VALUES (?, ?, ?, ?)',
-      [cleanName, cleanEmail, password_hash, 'borrower']
+      'INSERT INTO users (full_name, student_id, email, password_hash, role) VALUES (?, ?, ?, ?, ?)',
+      [cleanName, cleanId, cleanEmail, password_hash, 'borrower']
     );
 
     const user = {
       id: result.insertId,
       full_name: cleanName,
+      student_id: cleanId,
       email: cleanEmail,
       role: 'borrower',
     };
@@ -69,7 +91,7 @@ router.post('/register', async (req, res) => {
   }
 });
 
-// POST /api/auth/login — signs in admin, staff, or borrower
+// POST /api/auth/login — signs in admin or borrower
 router.post('/login', async (req, res) => {
   const { email, password } = req.body;
 
@@ -94,6 +116,7 @@ router.post('/login', async (req, res) => {
     const user = {
       id: dbUser.id,
       full_name: dbUser.full_name,
+      student_id: dbUser.student_id || null,
       email: dbUser.email,
       role: dbUser.role,
     };

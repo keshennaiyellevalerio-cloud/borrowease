@@ -3,6 +3,54 @@ import axios from 'axios';
 
 const API_BORROW = 'http://localhost:5000/api/borrow';
 
+const getItemName = (item) =>
+  item?.name ?? item?.equipment_name ?? item?.title ?? 'Equipment';
+
+const getItemCode = (item) =>
+  item?.item_code ?? item?.asset_code ?? `ITEM-${item?.id ?? ''}`;
+
+const getItemCondition = (item) =>
+  item?.item_condition ?? item?.condition ?? 'good';
+
+// Format ISO/MySQL datetime into "Dec 3, 2026, 2:30 PM"
+function formatDateTime(val) {
+  if (!val) return 'Not set';
+  const d = new Date(val);
+  if (Number.isNaN(d.getTime())) return String(val);
+  return d.toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+// Convert ISO/MySQL datetime into "YYYY-MM-DDTHH:mm" for <input type="datetime-local" />
+function toDateTimeLocalValue(val) {
+  if (!val) return '';
+  const d = new Date(val);
+  if (Number.isNaN(d.getTime())) {
+    return String(val).replace(' ', 'T').slice(0, 16);
+  }
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(
+    d.getHours()
+  )}:${pad(d.getMinutes())}`;
+}
+
+// Default borrow time (next rounded hour) and return time (+3 hours)
+function getDefaultBorrowWindow() {
+  const start = new Date();
+  start.setMinutes(0, 0, 0);
+  start.setHours(start.getHours() + 1);
+  const end = new Date(start.getTime() + 3 * 60 * 60 * 1000);
+  return {
+    borrow: toDateTimeLocalValue(start),
+    due: toDateTimeLocalValue(end),
+  };
+}
+
 export default function BorrowerDashboard({ user, items, loadingItems, onLogout, onRefreshItems }) {
   const [activeTab, setActiveTab] = useState('browse'); // 'browse' | 'requests' | 'rules'
   const [search, setSearch] = useState('');
@@ -13,13 +61,21 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
   const [myRequests, setMyRequests] = useState([]);
   const [loadingRequests, setLoadingRequests] = useState(false);
 
-  // Modals
+  // Modals: View Details, New Borrow Request, Edit Pending Request, Cancel Confirmation
   const [detailItem, setDetailItem] = useState(null);
   const [requestItem, setRequestItem] = useState(null);
+  const [editingRequest, setEditingRequest] = useState(null);
+  const [cancelTarget, setCancelTarget] = useState(null);
+
+  // Shared form fields for New / Edit request modal
   const [requestQty, setRequestQty] = useState(1);
+  const [requestBorrowDate, setRequestBorrowDate] = useState('');
   const [requestDueDate, setRequestDueDate] = useState('');
   const [requestPurpose, setRequestPurpose] = useState('');
+  const [formError, setFormError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+
   const [toast, setToast] = useState({ type: '', text: '' });
 
   const fetchMyRequests = async () => {
@@ -39,7 +95,6 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
     fetchMyRequests();
   }, [user?.id]);
 
-  // Dynamic filter dropdown options
   const categories = useMemo(() => {
     const set = new Set(items.map((i) => i.category).filter(Boolean));
     return ['All', ...Array.from(set)];
@@ -52,7 +107,6 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
     return ['All', ...Array.from(set)];
   }, [items]);
 
-  // Summary metrics for the hero banner
   const activeBorrowed = myRequests.filter((r) => r.status === 'approved');
   const pendingRequests = myRequests.filter((r) => r.status === 'pending');
   const availableItemsCount = items.reduce((sum, item) => {
@@ -73,60 +127,133 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
     const q = search.trim().toLowerCase();
     if (!q) return true;
     return (
-      (item.equipment_name || '').toLowerCase().includes(q) ||
-      (item.asset_code || '').toLowerCase().includes(q) ||
+      getItemName(item).toLowerCase().includes(q) ||
+      getItemCode(item).toLowerCase().includes(q) ||
       (item.category || '').toLowerCase().includes(q) ||
       loc.toLowerCase().includes(q)
     );
   });
 
+  // Open modal for a NEW borrow request
   const openRequestModal = (item) => {
+    const defaults = getDefaultBorrowWindow();
+    setEditingRequest(null);
     setRequestItem(item);
     setRequestQty(1);
-    setRequestDueDate('');
+    setRequestBorrowDate(defaults.borrow);
+    setRequestDueDate(defaults.due);
     setRequestPurpose('');
-    setToast({ type: '', text: '' });
+    setFormError('');
   };
 
-  const handleSubmitRequest = async (e) => {
+  // Open modal to EDIT an existing pending request
+  const openEditRequestModal = (req) => {
+    setRequestItem(null);
+    setEditingRequest(req);
+    setRequestQty(req.quantity || 1);
+    setRequestBorrowDate(toDateTimeLocalValue(req.borrow_date));
+    setRequestDueDate(toDateTimeLocalValue(req.due_date));
+    setRequestPurpose(req.purpose || '');
+    setFormError('');
+  };
+
+  const closeRequestModal = () => {
+    setRequestItem(null);
+    setEditingRequest(null);
+    setFormError('');
+  };
+
+  // Submit either NEW request (POST) or EDITED pending request (PUT)
+  const handleSaveRequest = async (e) => {
     e.preventDefault();
-    if (!requestItem) return;
+    setFormError('');
+
+    if (!requestBorrowDate || !requestDueDate) {
+      setFormError('Please select both borrow date/time and return date/time.');
+      return;
+    }
+
+    if (new Date(requestDueDate) <= new Date(requestBorrowDate)) {
+      setFormError('Return date & time must be after the borrow date & time.');
+      return;
+    }
+
     setSubmitting(true);
-    setToast({ type: '', text: '' });
 
     try {
-      await axios.post(API_BORROW, {
-        user_id: user.id,
-        equipment_id: requestItem.id,
-        quantity: requestQty,
-        due_date: requestDueDate || null,
-        purpose: requestPurpose,
-      });
-      setRequestItem(null);
-      setToast({
-        type: 'success',
-        text: `Request for "${requestItem.equipment_name}" sent for approval!`,
-      });
-      fetchMyRequests();
+      if (editingRequest) {
+        await axios.put(`${API_BORROW}/${editingRequest.id}`, {
+          user_id: user.id,
+          quantity: requestQty,
+          borrow_date: requestBorrowDate,
+          due_date: requestDueDate,
+          purpose: requestPurpose,
+        });
+        const name = editingRequest.equipment_name || 'Equipment';
+        closeRequestModal();
+        setToast({
+          type: 'success',
+          text: `Updated your pending request for "${name}".`,
+        });
+      } else if (requestItem) {
+        const chosenName = getItemName(requestItem);
+        await axios.post(API_BORROW, {
+          user_id: user.id,
+          equipment_id: requestItem.id,
+          quantity: requestQty,
+          borrow_date: requestBorrowDate,
+          due_date: requestDueDate,
+          purpose: requestPurpose,
+        });
+        closeRequestModal();
+        setToast({
+          type: 'success',
+          text: `Request for "${chosenName}" sent for approval!`,
+        });
+      }
+
+      await fetchMyRequests();
       if (onRefreshItems) onRefreshItems();
     } catch (err) {
-      setToast({
-        type: 'error',
-        text: err.response?.data?.message || 'Could not submit borrow request.',
-      });
+      setFormError(err.response?.data?.message || 'Could not save borrow request.');
     } finally {
       setSubmitting(false);
     }
   };
 
+  // Confirm and DELETE a pending request
+  const handleConfirmCancel = async () => {
+    if (!cancelTarget) return;
+    setCancelling(true);
+    try {
+      await axios.delete(`${API_BORROW}/${cancelTarget.id}?user_id=${user.id}`);
+      const cancelledName = cancelTarget.equipment_name || 'Equipment';
+      setCancelTarget(null);
+      setToast({
+        type: 'success',
+        text: `Cancelled your pending request for "${cancelledName}".`,
+      });
+      await fetchMyRequests();
+      if (onRefreshItems) onRefreshItems();
+    } catch (err) {
+      setCancelTarget(null);
+      setToast({
+        type: 'error',
+        text: err.response?.data?.message || 'Could not cancel request.',
+      });
+    } finally {
+      setCancelling(false);
+    }
+  };
+
   const activeCount = activeBorrowed.length + pendingRequests.length;
+  const isModalOpen = Boolean(requestItem || editingRequest);
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
       {/* Top Navbar */}
       <header className="bg-white border-b border-slate-200 sticky top-0 z-20">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-          {/* Brand + Nav Links */}
           <div className="flex items-center gap-6">
             <div className="flex items-center gap-2.5">
               <div className="w-9 h-9 rounded-lg bg-blue-600 text-white flex items-center justify-center font-bold text-base shadow-xs">
@@ -184,7 +311,6 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
             </nav>
           </div>
 
-          {/* Right User Info & Sign Out */}
           <div className="flex items-center gap-3">
             <div className="hidden sm:block relative">
               <input
@@ -252,7 +378,6 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
       </header>
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
-        {/* Toast Banner */}
         {toast.text && (
           <div
             className={`rounded-xl border px-4 py-3 text-sm flex items-center justify-between ${
@@ -280,7 +405,7 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
                 Browse &amp; Request School Equipment
               </h1>
               <p className="mt-1.5 text-sm text-slate-600">
-                Search available campus equipment, check locations, and request items for classes, labs, sports, or school events.
+                Search available campus equipment, schedule exact borrow and return times, and manage your pending requests before admin review.
               </p>
             </div>
 
@@ -300,7 +425,7 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
                 <div className="mt-1 text-xl font-bold text-slate-900">
                   {pendingRequests.length} {pendingRequests.length === 1 ? 'request' : 'requests'}
                 </div>
-                <div className="mt-0.5 text-xs text-slate-500">Awaiting approval</div>
+                <div className="mt-0.5 text-xs text-slate-500">Editable until reviewed</div>
               </div>
 
               <div className="bg-white rounded-xl border border-slate-200/80 px-4 py-3.5 min-w-[155px] shadow-2xs">
@@ -319,11 +444,9 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
         {/* TAB 1: BROWSE EQUIPMENT */}
         {activeTab === 'browse' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            {/* Left 8 Cols: Equipment Catalog */}
             <div className="lg:col-span-8 space-y-4">
               <h2 className="text-lg font-bold text-slate-900">Equipment Catalog</h2>
 
-              {/* Filter Bar */}
               <div className="flex flex-wrap items-center gap-3">
                 <input
                   type="text"
@@ -368,7 +491,6 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
                 </label>
               </div>
 
-              {/* Cards Grid */}
               {loadingItems ? (
                 <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center text-sm text-slate-500">
                   Loading school equipment...
@@ -383,6 +505,8 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
                     const loc = item.location ?? item.lab_location ?? 'Campus Storage';
                     const avail = Number(item.available_quantity ?? item.total_quantity ?? 1);
                     const isAvailable = item.status === 'available' && avail > 0;
+                    const itemName = getItemName(item);
+                    const itemCode = getItemCode(item);
 
                     return (
                       <div
@@ -393,10 +517,10 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
                           <div className="flex items-start justify-between gap-2">
                             <div>
                               <h3 className="text-base font-bold text-slate-900">
-                                {item.equipment_name || 'Unnamed Equipment'}
+                                {itemName}
                               </h3>
                               <div className="text-xs font-mono text-slate-500 mt-0.5">
-                                {item.asset_code || `ITEM-${item.id}`}
+                                {itemCode}
                               </div>
                             </div>
 
@@ -464,7 +588,7 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
               )}
             </div>
 
-            {/* Right 4 Cols: My Active Borrowings & Requests */}
+            {/* Right Sidebar: My Active Borrowings & Requests with Edit / Cancel */}
             <aside className="lg:col-span-4 space-y-4">
               <h2 className="text-lg font-bold text-slate-900">
                 My Active Borrowings &amp; Requests
@@ -479,7 +603,7 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
                       onClick={() => setActiveTab('requests')}
                       className="text-xs font-semibold text-blue-600 hover:text-blue-700 cursor-pointer"
                     >
-                      View all
+                      View all ({myRequests.length})
                     </button>
                   )}
                 </div>
@@ -493,38 +617,65 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
                 ) : (
                   <div className="divide-y divide-slate-100">
                     {myRequests.slice(0, 4).map((req) => (
-                      <div key={req.id} className="py-3 first:pt-0 last:pb-0 flex items-start justify-between gap-3">
-                        <div>
-                          <div className="text-sm font-semibold text-slate-900">
-                            {req.equipment_name}{' '}
-                            <span className="font-normal text-slate-500">
-                              ({req.asset_code})
-                            </span>
+                      <div key={req.id} className="py-3.5 first:pt-0 last:pb-0 space-y-2">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="text-sm font-semibold text-slate-900">
+                              {req.equipment_name}{' '}
+                              <span className="font-normal text-slate-500">
+                                ({req.item_code || req.asset_code})
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-500 mt-1 space-y-0.5">
+                              <div>
+                                <span className="font-medium text-slate-600">Borrow:</span>{' '}
+                                {formatDateTime(req.borrow_date)}
+                              </div>
+                              <div>
+                                <span className="font-medium text-slate-600">Return:</span>{' '}
+                                {formatDateTime(req.due_date)}
+                              </div>
+                            </div>
                           </div>
-                          <div className="text-xs text-slate-500 mt-0.5">
-                            {req.due_date
-                              ? `Due: ${new Date(req.due_date).toLocaleDateString()}`
-                              : `Qty: ${req.quantity}`}
-                          </div>
+
+                          <span
+                            className={`px-2.5 py-1 rounded-full text-[11px] font-semibold capitalize shrink-0 ${
+                              req.status === 'approved'
+                                ? 'bg-emerald-50 text-emerald-700'
+                                : req.status === 'pending'
+                                ? 'bg-blue-50 text-blue-700'
+                                : req.status === 'rejected'
+                                ? 'bg-rose-50 text-rose-700'
+                                : 'bg-slate-100 text-slate-600'
+                            }`}
+                          >
+                            {req.status === 'approved'
+                              ? 'Approved / Released'
+                              : req.status === 'pending'
+                              ? 'Pending Approval'
+                              : req.status}
+                          </span>
                         </div>
 
-                        <span
-                          className={`px-2.5 py-1 rounded-full text-[11px] font-semibold capitalize shrink-0 ${
-                            req.status === 'approved'
-                              ? 'bg-emerald-50 text-emerald-700'
-                              : req.status === 'pending'
-                              ? 'bg-blue-50 text-blue-700'
-                              : req.status === 'rejected'
-                              ? 'bg-rose-50 text-rose-700'
-                              : 'bg-slate-100 text-slate-600'
-                          }`}
-                        >
-                          {req.status === 'approved'
-                            ? 'Approved / Released'
-                            : req.status === 'pending'
-                            ? 'Pending Approval'
-                            : req.status}
-                        </span>
+                        {req.status === 'pending' && (
+                          <div className="flex items-center gap-3 pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() => openEditRequestModal(req)}
+                              className="text-xs font-semibold text-blue-600 hover:text-blue-800 cursor-pointer"
+                            >
+                              Edit details
+                            </button>
+                            <span className="text-slate-300">•</span>
+                            <button
+                              type="button"
+                              onClick={() => setCancelTarget(req)}
+                              className="text-xs font-semibold text-rose-600 hover:text-rose-800 cursor-pointer"
+                            >
+                              Cancel request
+                            </button>
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -533,7 +684,7 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
                 <div className="rounded-xl bg-blue-50/70 border border-blue-100 p-3 text-xs text-slate-600 flex items-start gap-2">
                   <span className="text-blue-600 font-bold">i</span>
                   <span>
-                    Items must be returned to the designated campus room or admin desk before 5:00 PM on the due date.
+                    You can edit or cancel any request while it is still <strong>Pending Approval</strong>. Once approved, coordinate directly with the campus admin desk.
                   </span>
                 </div>
               </div>
@@ -544,17 +695,17 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
         {/* TAB 2: MY REQUESTS FULL LIST */}
         {activeTab === 'requests' && (
           <section className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
-            <div className="p-5 border-b border-slate-200 flex items-center justify-between">
+            <div className="p-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
               <div>
                 <h2 className="text-lg font-bold text-slate-900">My Borrow Requests</h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Track approval status, pickup locations, and return due dates.
+                  Edit or cancel pending requests before admin review, or track approved pickup and return schedules.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setActiveTab('browse')}
-                className="rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer"
+                className="rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 cursor-pointer self-start sm:self-auto"
               >
                 + New Request
               </button>
@@ -572,25 +723,32 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
                       <th className="py-3 px-4 font-semibold">Equipment</th>
                       <th className="py-3 px-4 font-semibold">Location</th>
                       <th className="py-3 px-4 font-semibold">Qty</th>
+                      <th className="py-3 px-4 font-semibold">Borrow Date &amp; Time</th>
+                      <th className="py-3 px-4 font-semibold">Return Date &amp; Time</th>
                       <th className="py-3 px-4 font-semibold">Purpose</th>
-                      <th className="py-3 px-4 font-semibold">Due Date</th>
                       <th className="py-3 px-4 font-semibold">Status</th>
+                      <th className="py-3 px-4 font-semibold text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {myRequests.map((req) => (
-                      <tr key={req.id}>
+                      <tr key={req.id} className="hover:bg-slate-50/70">
                         <td className="py-3 px-4 font-medium text-slate-900">
                           {req.equipment_name}{' '}
                           <span className="text-xs font-mono text-slate-500">
-                            ({req.asset_code})
+                            ({req.item_code || req.asset_code})
                           </span>
                         </td>
                         <td className="py-3 px-4 text-slate-600">{req.location || '-'}</td>
                         <td className="py-3 px-4 text-slate-700">{req.quantity}</td>
-                        <td className="py-3 px-4 text-slate-600">{req.purpose || '-'}</td>
-                        <td className="py-3 px-4 text-slate-600">
-                          {req.due_date ? new Date(req.due_date).toLocaleDateString() : 'Not set'}
+                        <td className="py-3 px-4 text-xs text-slate-600 whitespace-nowrap">
+                          {formatDateTime(req.borrow_date)}
+                        </td>
+                        <td className="py-3 px-4 text-xs text-slate-600 whitespace-nowrap">
+                          {formatDateTime(req.due_date)}
+                        </td>
+                        <td className="py-3 px-4 text-slate-600 max-w-[200px] truncate">
+                          {req.purpose || '-'}
                         </td>
                         <td className="py-3 px-4">
                           <span
@@ -606,6 +764,28 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
                           >
                             {req.status}
                           </span>
+                        </td>
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          {req.status === 'pending' ? (
+                            <div className="inline-flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => openEditRequestModal(req)}
+                                className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-semibold text-blue-600 hover:bg-blue-50 cursor-pointer"
+                              >
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setCancelTarget(req)}
+                                className="rounded-lg border border-rose-200 px-2.5 py-1 text-xs font-semibold text-rose-600 hover:bg-rose-50 cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="text-xs text-slate-400">Locked</span>
+                          )}
                         </td>
                       </tr>
                     ))}
@@ -624,25 +804,25 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
               <div className="p-4 rounded-xl bg-slate-50 border border-slate-200/70">
                 <h3 className="font-semibold text-slate-900">1. Pickup &amp; Identification</h3>
                 <p className="mt-1">
-                  Present your school ID at the item&rsquo;s listed campus location once your request status changes to Approved.
+                  Present your school ID at the item&rsquo;s listed campus location at your scheduled borrow date and time once approved.
                 </p>
               </div>
               <div className="p-4 rounded-xl bg-slate-50 border border-slate-200/70">
-                <h3 className="font-semibold text-slate-900">2. Same-Day &amp; Scheduled Returns</h3>
+                <h3 className="font-semibold text-slate-900">2. On-Time Returns</h3>
                 <p className="mt-1">
-                  All borrowed school equipment must be returned before 5:00 PM on your selected due date.
+                  Return borrowed equipment on or before your scheduled return date and time so other classes and orgs can use it.
                 </p>
               </div>
               <div className="p-4 rounded-xl bg-slate-50 border border-slate-200/70">
-                <h3 className="font-semibold text-slate-900">3. Care &amp; Inspection</h3>
+                <h3 className="font-semibold text-slate-900">3. Editing or Cancelling Requests</h3>
                 <p className="mt-1">
-                  Inspect items upon release and report any existing damage immediately so it is logged properly.
+                  You may modify your schedule or cancel accidental requests anytime while the status is still <strong>Pending Approval</strong>.
                 </p>
               </div>
               <div className="p-4 rounded-xl bg-slate-50 border border-slate-200/70">
-                <h3 className="font-semibold text-slate-900">4. Extensions</h3>
+                <h3 className="font-semibold text-slate-900">4. Care &amp; Inspection</h3>
                 <p className="mt-1">
-                  Need an item longer for a class project or school event? Notify the admin before your due date.
+                  Inspect items upon pickup and report any existing wear or damage to the admin right away.
                 </p>
               </div>
             </div>
@@ -657,10 +837,10 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
             <div className="flex items-start justify-between">
               <div>
                 <span className="text-xs font-mono text-blue-600 font-semibold">
-                  {detailItem.asset_code}
+                  {getItemCode(detailItem)}
                 </span>
                 <h3 className="text-lg font-bold text-slate-900">
-                  {detailItem.equipment_name}
+                  {getItemName(detailItem)}
                 </h3>
               </div>
               <button
@@ -683,7 +863,7 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
               </div>
               <div>
                 <span className="font-medium text-slate-800">Condition:</span>{' '}
-                <span className="capitalize">{detailItem.condition || 'good'}</span>
+                <span className="capitalize">{getItemCondition(detailItem)}</span>
               </div>
               <div>
                 <span className="font-medium text-slate-800">Availability:</span>{' '}
@@ -718,19 +898,32 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
         </div>
       )}
 
-      {/* REQUEST TO BORROW MODAL */}
-      {requestItem && (
+      {/* NEW REQUEST OR EDIT PENDING REQUEST MODAL */}
+      {isModalOpen && (
         <div className="fixed inset-0 z-30 bg-slate-900/40 flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl border border-slate-200 max-w-md w-full p-6 shadow-lg">
             <h3 className="text-lg font-bold text-slate-900">
-              Request {requestItem.equipment_name}
+              {editingRequest
+                ? `Edit Request: ${editingRequest.equipment_name}`
+                : `Request ${getItemName(requestItem)}`}
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Asset Code: {requestItem.asset_code} • Location:{' '}
-              {requestItem.location ?? requestItem.lab_location}
+              {editingRequest
+                ? `Item Code: ${editingRequest.item_code || editingRequest.asset_code} • Location: ${
+                    editingRequest.location || 'Campus Storage'
+                  }`
+                : `Item Code: ${getItemCode(requestItem)} • Location: ${
+                    requestItem.location ?? requestItem.lab_location ?? 'Campus Storage'
+                  }`}
             </p>
 
-            <form onSubmit={handleSubmitRequest} className="mt-4 space-y-3.5">
+            {formError && (
+              <div className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                {formError}
+              </div>
+            )}
+
+            <form onSubmit={handleSaveRequest} className="mt-4 space-y-3.5">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Quantity
@@ -738,7 +931,11 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
                 <input
                   type="number"
                   min="1"
-                  max={requestItem.available_quantity ?? requestItem.total_quantity ?? 1}
+                  max={
+                    requestItem
+                      ? requestItem.available_quantity ?? requestItem.total_quantity ?? 1
+                      : 50
+                  }
                   required
                   value={requestQty}
                   onChange={(e) => setRequestQty(Number(e.target.value))}
@@ -746,17 +943,32 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
                 />
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Return Due Date
-                </label>
-                <input
-                  type="date"
-                  required
-                  value={requestDueDate}
-                  onChange={(e) => setRequestDueDate(e.target.value)}
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Borrow Date &amp; Time
+                  </label>
+                  <input
+                    type="datetime-local"
+                    required
+                    value={requestBorrowDate}
+                    onChange={(e) => setRequestBorrowDate(e.target.value)}
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs sm:text-sm focus:border-blue-600 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Return Date &amp; Time
+                  </label>
+                  <input
+                    type="datetime-local"
+                    required
+                    value={requestDueDate}
+                    onChange={(e) => setRequestDueDate(e.target.value)}
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs sm:text-sm focus:border-blue-600 focus:outline-none"
+                  />
+                </div>
               </div>
 
               <div>
@@ -768,7 +980,7 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
                   required
                   value={requestPurpose}
                   onChange={(e) => setRequestPurpose(e.target.value)}
-                  placeholder="e.g., Grade 11 Physics Lab / Intramurals"
+                  placeholder="e.g., Grade 11 Physics Lab / Student Council Assembly"
                   className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-blue-600 focus:outline-none"
                 />
               </div>
@@ -776,20 +988,72 @@ export default function BorrowerDashboard({ user, items, loadingItems, onLogout,
               <div className="pt-2 flex justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setRequestItem(null)}
+                  onClick={closeRequestModal}
                   className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
                 >
-                  Cancel
+                  Close
                 </button>
                 <button
                   type="submit"
                   disabled={submitting}
                   className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:bg-blue-400 cursor-pointer"
                 >
-                  {submitting ? 'Submitting...' : 'Submit Request'}
+                  {submitting
+                    ? 'Saving...'
+                    : editingRequest
+                    ? 'Save Changes'
+                    : 'Submit Request'}
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* CANCEL REQUEST CONFIRMATION MODAL */}
+      {cancelTarget && (
+        <div className="fixed inset-0 z-30 bg-slate-900/40 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 max-w-sm w-full p-6 shadow-lg space-y-4">
+            <div>
+              <h3 className="text-lg font-bold text-slate-900">Cancel Borrow Request?</h3>
+              <p className="mt-1.5 text-sm text-slate-600">
+                Are you sure you want to cancel your pending request for{' '}
+                <span className="font-semibold text-slate-900">
+                  {cancelTarget.equipment_name}
+                </span>{' '}
+                ({cancelTarget.item_code || cancelTarget.asset_code})? This cannot be undone.
+              </p>
+            </div>
+
+            <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3 text-xs text-slate-600 space-y-1">
+              <div>
+                <span className="font-semibold text-slate-700">Scheduled Borrow:</span>{' '}
+                {formatDateTime(cancelTarget.borrow_date)}
+              </div>
+              <div>
+                <span className="font-semibold text-slate-700">Scheduled Return:</span>{' '}
+                {formatDateTime(cancelTarget.due_date)}
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={cancelling}
+                onClick={() => setCancelTarget(null)}
+                className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Keep Request
+              </button>
+              <button
+                type="button"
+                disabled={cancelling}
+                onClick={handleConfirmCancel}
+                className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:bg-rose-400 cursor-pointer"
+              >
+                {cancelling ? 'Cancelling...' : 'Yes, Cancel Request'}
+              </button>
+            </div>
           </div>
         </div>
       )}
