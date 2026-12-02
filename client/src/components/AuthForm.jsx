@@ -40,6 +40,7 @@ function EyeIcon({ open }) {
 }
 
 export default function AuthForm({ onAuthSuccess }) {
+  const [loginPortal, setLoginPortal] = useState('borrower'); // 'borrower' | 'admin'
   const [isSignUp, setIsSignUp] = useState(false);
   const [fullName, setFullName] = useState('');
   const [studentId, setStudentId] = useState('');
@@ -53,6 +54,8 @@ export default function AuthForm({ onAuthSuccess }) {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
+  const isAdminLogin = loginPortal === 'admin' && !isSignUp;
+
   const passwordRules = useMemo(
     () => [
       { label: 'At least 8 characters', met: password.length >= 8 },
@@ -65,6 +68,14 @@ export default function AuthForm({ onAuthSuccess }) {
 
   const allRulesMet = passwordRules.every((r) => r.met);
   const passwordsMatch = confirmPassword.length > 0 && password === confirmPassword;
+
+  const switchPortal = (portal) => {
+    setLoginPortal(portal);
+    if (portal === 'admin') {
+      setIsSignUp(false);
+    }
+    setError('');
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -99,9 +110,20 @@ export default function AuthForm({ onAuthSuccess }) {
         : { email, password };
 
       const res = await axios.post(endpoint, payload);
+      const loggedInUser = res.data.user;
+
+      if (isAdminLogin && loggedInUser.role !== 'admin') {
+        setError('This account does not have Admin access. Switch to Borrower Sign In.');
+        return;
+      }
+
+      if (!isSignUp && loginPortal === 'borrower' && loggedInUser.role === 'admin') {
+        // Still allow signing in or prompt to use Admin Portal
+      }
+
       localStorage.setItem('borrowease_token', res.data.token);
-      localStorage.setItem('borrowease_user', JSON.stringify(res.data.user));
-      onAuthSuccess(res.data.user);
+      localStorage.setItem('borrowease_user', JSON.stringify(loggedInUser));
+      onAuthSuccess(loggedInUser);
     } catch (err) {
       setError(err.response?.data?.message || 'Unable to reach the server.');
     } finally {
@@ -111,6 +133,7 @@ export default function AuthForm({ onAuthSuccess }) {
 
   const toggleMode = () => {
     setIsSignUp((prev) => !prev);
+    setLoginPortal('borrower');
     setError('');
     setPassword('');
     setConfirmPassword('');
@@ -121,17 +144,59 @@ export default function AuthForm({ onAuthSuccess }) {
   return (
     <div className="min-h-screen bg-slate-50 flex items-center justify-center px-4 py-10">
       <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 shadow-sm p-8">
+        {/* Segregated Login Switcher */}
+        {!isSignUp && (
+          <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-100 mb-5">
+            <button
+              type="button"
+              onClick={() => switchPortal('borrower')}
+              className={`py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                loginPortal === 'borrower'
+                  ? 'bg-white text-slate-900 shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Borrower Sign In
+            </button>
+            <button
+              type="button"
+              onClick={() => switchPortal('admin')}
+              className={`py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                loginPortal === 'admin'
+                  ? 'bg-slate-900 text-white shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Admin Sign In
+            </button>
+          </div>
+        )}
+
         <div className="mb-6">
-          <span className="inline-flex items-center px-2.5 py-1 rounded-md text-xs font-semibold bg-blue-50 text-blue-700">
-            BorrowEase • School Resource System
+          <span
+            className={`inline-flex items-center px-2.5 py-1 rounded-md text-xs font-semibold ${
+              isAdminLogin
+                ? 'bg-slate-900 text-white'
+                : 'bg-blue-50 text-blue-700'
+            }`}
+          >
+            {isAdminLogin
+              ? 'BorrowEase • Admin Management Portal'
+              : 'BorrowEase • School Resource System'}
           </span>
           <h1 className="mt-3 text-2xl font-bold tracking-tight text-slate-900">
-            {isSignUp ? 'Create a borrower account' : 'Sign in to BorrowEase'}
+            {isSignUp
+              ? 'Create a borrower account'
+              : isAdminLogin
+              ? 'Admin sign in'
+              : 'Sign in to BorrowEase'}
           </h1>
           <p className="mt-1.5 text-sm text-slate-600">
             {isSignUp
               ? 'Register with your school ID to browse and request campus equipment.'
-              : 'Sign in with your school account to manage or borrow items.'}
+              : isAdminLogin
+              ? 'Sign in with an administrator account to approve requests and manage inventory.'
+              : 'Sign in with your school account to browse and request items.'}
           </p>
         </div>
 
@@ -172,7 +237,7 @@ export default function AuthForm({ onAuthSuccess }) {
                   required
                   value={studentId}
                   onChange={(e) => setStudentId(e.target.value)}
-                  placeholder="e.g., TUPM-00-0000"
+                  placeholder="e.g., 2024-00123-MN-0"
                   className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
                 />
               </div>
@@ -189,7 +254,7 @@ export default function AuthForm({ onAuthSuccess }) {
               required
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              placeholder="name@school.edu"
+              placeholder={isAdminLogin ? 'admin@school.edu' : 'name@school.edu'}
               className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
             />
           </div>
@@ -289,22 +354,34 @@ export default function AuthForm({ onAuthSuccess }) {
           <button
             type="submit"
             disabled={loading}
-            className="w-full rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:bg-blue-400 transition-colors cursor-pointer"
+            className={`w-full rounded-lg px-4 py-2.5 text-sm font-semibold text-white transition-colors cursor-pointer disabled:opacity-60 ${
+              isAdminLogin
+                ? 'bg-slate-900 hover:bg-slate-800'
+                : 'bg-blue-600 hover:bg-blue-700'
+            }`}
           >
-            {loading ? 'Please wait...' : isSignUp ? 'Sign Up' : 'Sign In'}
+            {loading
+              ? 'Please wait...'
+              : isSignUp
+              ? 'Sign Up'
+              : isAdminLogin
+              ? 'Sign In to Admin Portal'
+              : 'Sign In'}
           </button>
         </form>
 
-        <div className="mt-6 pt-5 border-t border-slate-100 text-center text-sm text-slate-600">
-          {isSignUp ? 'Already have an account?' : "Don't have an account?"}{' '}
-          <button
-            type="button"
-            onClick={toggleMode}
-            className="font-semibold text-blue-600 hover:text-blue-700 cursor-pointer"
-          >
-            {isSignUp ? 'Sign in' : 'Sign up'}
-          </button>
-        </div>
+        {!isAdminLogin && (
+          <div className="mt-6 pt-5 border-t border-slate-100 text-center text-sm text-slate-600">
+            {isSignUp ? 'Already have an account?' : "Don't have an account?"}{' '}
+            <button
+              type="button"
+              onClick={toggleMode}
+              className="font-semibold text-blue-600 hover:text-blue-700 cursor-pointer"
+            >
+              {isSignUp ? 'Sign in' : 'Sign up'}
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
