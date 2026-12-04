@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { apiRequest } from '../services/api';
 
 const EMPTY_GEAR = {
+  item_code: '',
   name: '',
   brand: '',
   category: 'Mirrorless Cameras',
@@ -14,9 +15,38 @@ const EMPTY_GEAR = {
   security_deposit: '',
   total_quantity: 1,
   available_quantity: 1,
+  equipment_condition: 'Excellent',
   status: 'Available',
   image_url: '',
 };
+
+function generateItemCode(brand, name) {
+  const b =
+    String(brand || 'LNS')
+      .replace(/[^a-zA-Z0-9]/g, '')
+      .slice(0, 3)
+      .toUpperCase() || 'LNS';
+  const n =
+    String(name || 'GEAR')
+      .replace(/[^a-zA-Z0-9]/g, '')
+      .slice(0, 4)
+      .toUpperCase() || 'GEAR';
+  const suffix = Math.floor(100 + Math.random() * 900);
+  return `${b}-${n}-${suffix}`;
+}
+
+function formatDateTime(val) {
+  if (!val) return '—';
+  const d = new Date(val);
+  if (Number.isNaN(d.getTime())) return String(val);
+  return d.toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
 
 export default function AdminDashboard({ onCatalogChanged }) {
   const [tab, setTab] = useState('bookings'); // 'bookings' | 'equipment' | 'logs'
@@ -43,28 +73,30 @@ export default function AdminDashboard({ onCatalogChanged }) {
   // Return inspection state
   const [inspectingId, setInspectingId] = useState(null);
   const [returnForm, setReturnForm] = useState({
-    condition_status: 'good',
-    damage_fee: 0,
+    return_condition: 'good',
+    missing_accessories: '',
     late_fee: 0,
-    deposit_action: 'refund_full',
-    notes: '',
+    additional_charges: 0,
+    deposit_refund_amount: 0,
+    deposit_refund_status: 'refunded',
+    inspection_notes: '',
   });
 
   async function loadAll() {
     setLoading(true);
     setError('');
     try {
-      const [statsData, bookingsData, eqData, logsData] = await Promise.all([
-        apiRequest('/admin/stats'),
+      const [overviewData, bookingsData, eqData, logsData] = await Promise.all([
+        apiRequest('/admin/overview'),
         apiRequest('/admin/bookings'),
-        apiRequest('/equipment'),
+        apiRequest('/admin/equipment'),
         apiRequest('/admin/activity-logs'),
       ]);
-      setStats(statsData);
-      setBookings(bookingsData);
-      setEquipment(eqData);
-      setLogs(logsData);
-      if (eqData.length > 0 && !shotForm.equipment_id) {
+      setStats(overviewData?.stats || null);
+      setBookings(Array.isArray(bookingsData) ? bookingsData : []);
+      setEquipment(Array.isArray(eqData) ? eqData : []);
+      setLogs(Array.isArray(logsData) ? logsData : []);
+      if (Array.isArray(eqData) && eqData.length > 0 && !shotForm.equipment_id) {
         setShotForm((prev) => ({ ...prev, equipment_id: String(eqData[0].id) }));
       }
     } catch (err) {
@@ -83,11 +115,17 @@ export default function AdminDashboard({ onCatalogChanged }) {
     setTimeout(() => setMessage(''), 3500);
   }
 
-  async function handleBookingAction(id, action) {
+  async function handleStatusChange(id, nextStatus, nextDeliveryStatus = null) {
     setError('');
     try {
-      await apiRequest(`/admin/bookings/${id}/${action}`, { method: 'PATCH', body: {} });
-      notify(`Booking #${id} updated (${action})`);
+      await apiRequest(`/admin/bookings/${id}/status`, {
+        method: 'PATCH',
+        body: {
+          status: nextStatus,
+          ...(nextDeliveryStatus ? { delivery_status: nextDeliveryStatus } : {}),
+        },
+      });
+      notify(`Booking #${id} updated to ${nextStatus.replaceAll('_', ' ')}`);
       await loadAll();
       if (onCatalogChanged) onCatalogChanged();
     } catch (err) {
@@ -95,16 +133,54 @@ export default function AdminDashboard({ onCatalogChanged }) {
     }
   }
 
+  async function handleMarkPaid(booking) {
+    setError('');
+    try {
+      const due = Number(booking.total_amount_due || 0);
+      await apiRequest(`/admin/bookings/${booking.id}/payment`, {
+        method: 'POST',
+        body: {
+          amount_paid: due,
+          payment_method: booking.payment_method || 'gcash',
+          payment_status: 'paid',
+          notes: 'Settled in full via Admin Dashboard',
+        },
+      });
+      notify(`Payment marked as paid (₱${due.toLocaleString()}) for ${booking.booking_ref}`);
+      await loadAll();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  function openReturnInspector(booking) {
+    if (inspectingId === booking.id) {
+      setInspectingId(null);
+      return;
+    }
+    setInspectingId(booking.id);
+    setReturnForm({
+      return_condition: 'good',
+      missing_accessories: '',
+      late_fee: 0,
+      additional_charges: 0,
+      deposit_refund_amount: Number(booking.deposit_amount || 0),
+      deposit_refund_status: 'refunded',
+      inspection_notes: '',
+    });
+  }
+
   async function handleReturnSubmit(e, bookingId) {
     e.preventDefault();
     setError('');
     try {
       await apiRequest(`/admin/bookings/${bookingId}/return`, {
-        method: 'PATCH',
+        method: 'POST',
         body: {
           ...returnForm,
-          damage_fee: Number(returnForm.damage_fee) || 0,
           late_fee: Number(returnForm.late_fee) || 0,
+          additional_charges: Number(returnForm.additional_charges) || 0,
+          deposit_refund_amount: Number(returnForm.deposit_refund_amount) || 0,
         },
       });
       setInspectingId(null);
@@ -120,10 +196,13 @@ export default function AdminDashboard({ onCatalogChanged }) {
     e.preventDefault();
     setError('');
     try {
+      const cleanCode =
+        gearForm.item_code?.trim() || generateItemCode(gearForm.brand, gearForm.name);
       const payload = {
         ...gearForm,
+        item_code: cleanCode,
         daily_rate: Number(gearForm.daily_rate),
-        security_deposit: Number(gearForm.security_deposit),
+        security_deposit: Number(gearForm.security_deposit || 0),
         total_quantity: Number(gearForm.total_quantity),
         available_quantity: Number(gearForm.available_quantity),
       };
@@ -169,6 +248,7 @@ export default function AdminDashboard({ onCatalogChanged }) {
       });
       setShotForm((prev) => ({ ...prev, image_url: '', caption: '' }));
       notify('Sample shot added to camera gallery');
+      await loadAll();
     } catch (err) {
       setError(err.message);
     }
@@ -186,7 +266,7 @@ export default function AdminDashboard({ onCatalogChanged }) {
           </h2>
         </div>
 
-        <div className="flex gap-2 text-xs font-medium">
+        <div className="flex flex-wrap gap-2 text-xs font-medium">
           {[
             ['bookings', 'Bookings & Returns'],
             ['equipment', 'Inventory & Sample Shots'],
@@ -213,7 +293,7 @@ export default function AdminDashboard({ onCatalogChanged }) {
         <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <div className="rounded-xl border border-[#E8D9CD] bg-white p-4">
             <p className="text-xs text-[#8B7468]">Total Equipment Units</p>
-            <p className="mt-1 text-2xl font-semibold text-[#302C2A]">{stats.total_equipment_units}</p>
+            <p className="mt-1 text-2xl font-semibold text-[#302C2A]">{stats.total_units}</p>
           </div>
           <div className="rounded-xl border border-[#E8D9CD] bg-white p-4">
             <p className="text-xs text-[#8B7468]">Pending Bookings</p>
@@ -251,131 +331,219 @@ export default function AdminDashboard({ onCatalogChanged }) {
         <>
           {tab === 'bookings' && (
             <div className="mt-8 space-y-4">
-              {bookings.map((b) => (
-                <div key={b.id} className="rounded-xl border border-[#E8D9CD] bg-white p-5">
-                  <div className="flex flex-wrap items-start justify-between gap-4">
-                    <div>
-                      <span className="text-xs font-semibold uppercase text-[#8B7468]">
-                        {b.booking_ref} · {b.customer_name} ({b.customer_email})
+              {bookings.length === 0 ? (
+                <div className="rounded-xl border border-[#E8D9CD] bg-white p-8 text-center text-sm text-[#8B7468]">
+                  No reservations found yet.
+                </div>
+              ) : (
+                bookings.map((b) => (
+                  <div key={b.id} className="rounded-xl border border-[#E8D9CD] bg-white p-5">
+                    <div className="flex flex-wrap items-start justify-between gap-4">
+                      <div>
+                        <span className="text-xs font-semibold uppercase text-[#8B7468]">
+                          {b.booking_ref} · {b.customer_name} ({b.customer_email}) ·{' '}
+                          {String(b.fulfillment_type || 'pickup').toUpperCase()}
+                        </span>
+                        <h3 className="font-editorial text-2xl font-semibold text-[#302C2A]">
+                          {b.equipment_name || 'Camera Gear'} × {b.quantity || 1}
+                        </h3>
+                        <p className="mt-1 text-xs text-[#51443C]">
+                          <strong>Booked on:</strong> {formatDateTime(b.created_at)}
+                          {b.customer_phone ? ` · ${b.customer_phone}` : ''}
+                        </p>
+                        <p className="mt-0.5 text-xs text-[#51443C]">
+                          <strong>Rental Window:</strong> {formatDateTime(b.start_date)} →{' '}
+                          {formatDateTime(b.end_date)} ({b.rental_days || 1} day
+                          {(b.rental_days || 1) > 1 ? 's' : ''})
+                        </p>
+                        <p className="mt-0.5 text-xs text-[#51443C]">
+                          Total Due: ₱{Number(b.total_amount_due || 0).toLocaleString()} · Paid: ₱
+                          {Number(b.amount_paid || 0).toLocaleString()} (
+                          {b.payment_status || 'unpaid'}
+                          {b.payment_method ? ` via ${String(b.payment_method).toUpperCase()}` : ''}
+                          {b.payment_reference ? ` · Ref: ${b.payment_reference}` : ''}) · Deposit: ₱
+                          {Number(b.deposit_amount || 0).toLocaleString()} (
+                          {b.refund_status || 'held'})
+                        </p>
+                        {b.fulfillment_type === 'delivery' && b.delivery_address && (
+                          <p className="mt-0.5 text-xs text-[#8B7468]">
+                            <strong>Delivery Address:</strong> {b.delivery_address}
+                          </p>
+                        )}
+                      </div>
+                      <span className="rounded-full bg-[#F1E9E0] px-3 py-1 text-xs font-semibold capitalize">
+                        {String(b.status || '').replaceAll('_', ' ')}
                       </span>
-                      <h3 className="font-editorial text-2xl font-semibold text-[#302C2A]">
-                        {b.equipment_name} × {b.quantity}
-                      </h3>
-                      <p className="text-xs text-[#51443C]">
-                        Total: ₱{Number(b.total_amount_due || 0).toLocaleString()} · Deposit: ₱
-                        {Number(b.deposit_amount || 0).toLocaleString()} ({b.refund_status || 'held'})
-                      </p>
                     </div>
-                    <span className="rounded-full bg-[#F1E9E0] px-3 py-1 text-xs font-semibold capitalize">
-                      {String(b.status || '').replaceAll('_', ' ')}
-                    </span>
-                  </div>
 
-                  <div className="mt-4 flex flex-wrap gap-2">
-                    {b.status === 'pending_approval' && (
-                      <>
+                    <div className="mt-4 flex flex-wrap gap-2">
+                      {b.status === 'pending' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => handleStatusChange(b.id, 'approved')}
+                            className="rounded-lg bg-[#302C2A] px-3.5 py-1.5 text-xs font-medium text-white"
+                          >
+                            Approve
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleStatusChange(b.id, 'rejected')}
+                            className="rounded-lg border border-[#E8D9CD] bg-white px-3.5 py-1.5 text-xs font-medium text-[#51443C]"
+                          >
+                            Reject
+                          </button>
+                        </>
+                      )}
+                      {b.status === 'approved' && (
                         <button
                           type="button"
-                          onClick={() => handleBookingAction(b.id, 'approve')}
+                          onClick={() => handleStatusChange(b.id, 'preparing')}
                           className="rounded-lg bg-[#302C2A] px-3.5 py-1.5 text-xs font-medium text-white"
                         >
-                          Approve
+                          Start Preparing Gear
                         </button>
+                      )}
+                      {b.status === 'preparing' && (
                         <button
                           type="button"
-                          onClick={() => handleBookingAction(b.id, 'reject')}
-                          className="rounded-lg border border-[#E8D9CD] bg-white px-3.5 py-1.5 text-xs font-medium text-[#51443C]"
+                          onClick={() =>
+                            handleStatusChange(
+                              b.id,
+                              b.fulfillment_type === 'delivery'
+                                ? 'out_for_delivery'
+                                : 'ready_for_pickup',
+                              b.fulfillment_type === 'delivery' ? 'dispatched' : 'ready'
+                            )
+                          }
+                          className="rounded-lg bg-[#302C2A] px-3.5 py-1.5 text-xs font-medium text-white"
                         >
-                          Reject
+                          {b.fulfillment_type === 'delivery'
+                            ? 'Dispatch for Delivery'
+                            : 'Mark Ready for Pickup'}
                         </button>
-                      </>
-                    )}
-                    {b.status === 'confirmed' && (
-                      <button
-                        type="button"
-                        onClick={() => handleBookingAction(b.id, 'release')}
-                        className="rounded-lg bg-[#302C2A] px-3.5 py-1.5 text-xs font-medium text-white"
+                      )}
+                      {['ready_for_pickup', 'out_for_delivery'].includes(b.status) && (
+                        <button
+                          type="button"
+                          onClick={() => handleStatusChange(b.id, 'active', 'delivered')}
+                          className="rounded-lg bg-[#302C2A] px-3.5 py-1.5 text-xs font-medium text-white"
+                        >
+                          Release / Start Rental
+                        </button>
+                      )}
+                      {['active', 'overdue'].includes(b.status) && (
+                        <button
+                          type="button"
+                          onClick={() => openReturnInspector(b)}
+                          className="rounded-lg bg-[#51443C] px-3.5 py-1.5 text-xs font-medium text-white"
+                        >
+                          Inspect Return &amp; Deposit
+                        </button>
+                      )}
+                      {b.payment_status !== 'paid' &&
+                        !['cancelled', 'rejected'].includes(b.status) && (
+                          <button
+                            type="button"
+                            onClick={() => handleMarkPaid(b)}
+                            className="rounded-lg border border-[#E8D9CD] bg-[#F7F3EE] px-3.5 py-1.5 text-xs font-medium text-[#302C2A]"
+                          >
+                            Record Full Payment (₱
+                            {Number(b.total_amount_due || 0).toLocaleString()})
+                          </button>
+                        )}
+                    </div>
+
+                    {inspectingId === b.id && (
+                      <form
+                        onSubmit={(e) => handleReturnSubmit(e, b.id)}
+                        className="mt-4 grid gap-3 rounded-lg bg-[#F7F3EE] p-4 text-xs sm:grid-cols-4"
                       >
-                        Release Gear
-                      </button>
-                    )}
-                    {(b.status === 'active_rental' || b.status === 'overdue') && (
-                      <button
-                        type="button"
-                        onClick={() => setInspectingId(inspectingId === b.id ? null : b.id)}
-                        className="rounded-lg bg-[#51443C] px-3.5 py-1.5 text-xs font-medium text-white"
-                      >
-                        Inspect Return &amp; Deposit
-                      </button>
+                        <div>
+                          <label className="block font-medium">Condition</label>
+                          <select
+                            value={returnForm.return_condition}
+                            onChange={(e) =>
+                              setReturnForm({ ...returnForm, return_condition: e.target.value })
+                            }
+                            className="mt-1 w-full rounded border border-[#E8D9CD] bg-white p-1.5"
+                          >
+                            <option value="good">Good</option>
+                            <option value="minor_wear">Minor Wear</option>
+                            <option value="damaged">Damaged</option>
+                            <option value="missing_parts">Missing Parts</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block font-medium">Late Fee (₱)</label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={returnForm.late_fee}
+                            onChange={(e) =>
+                              setReturnForm({ ...returnForm, late_fee: e.target.value })
+                            }
+                            className="mt-1 w-full rounded border border-[#E8D9CD] bg-white p-1.5"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-medium">Damage / Extra Charges (₱)</label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={returnForm.additional_charges}
+                            onChange={(e) =>
+                              setReturnForm({
+                                ...returnForm,
+                                additional_charges: e.target.value,
+                              })
+                            }
+                            className="mt-1 w-full rounded border border-[#E8D9CD] bg-white p-1.5"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-medium">Deposit Refund (₱)</label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={returnForm.deposit_refund_amount}
+                            onChange={(e) =>
+                              setReturnForm({
+                                ...returnForm,
+                                deposit_refund_amount: e.target.value,
+                              })
+                            }
+                            className="mt-1 w-full rounded border border-[#E8D9CD] bg-white p-1.5"
+                          />
+                        </div>
+                        <div className="sm:col-span-2">
+                          <label className="block font-medium">Missing Accessories / Notes</label>
+                          <input
+                            type="text"
+                            placeholder="e.g. All batteries & charger returned"
+                            value={returnForm.inspection_notes}
+                            onChange={(e) =>
+                              setReturnForm({
+                                ...returnForm,
+                                inspection_notes: e.target.value,
+                              })
+                            }
+                            className="mt-1 w-full rounded border border-[#E8D9CD] bg-white p-1.5"
+                          />
+                        </div>
+                        <div className="flex items-end sm:col-span-2">
+                          <button
+                            type="submit"
+                            className="rounded-lg bg-[#302C2A] px-4 py-2 font-medium text-white"
+                          >
+                            Complete Return Inspection
+                          </button>
+                        </div>
+                      </form>
                     )}
                   </div>
-
-                  {inspectingId === b.id && (
-                    <form
-                      onSubmit={(e) => handleReturnSubmit(e, b.id)}
-                      className="mt-4 grid gap-3 rounded-lg bg-[#F7F3EE] p-4 text-xs sm:grid-cols-4"
-                    >
-                      <div>
-                        <label className="block font-medium">Condition</label>
-                        <select
-                          value={returnForm.condition_status}
-                          onChange={(e) =>
-                            setReturnForm({ ...returnForm, condition_status: e.target.value })
-                          }
-                          className="mt-1 w-full rounded border border-[#E8D9CD] bg-white p-1.5"
-                        >
-                          <option value="good">Good</option>
-                          <option value="minor_wear">Minor Wear</option>
-                          <option value="damaged">Damaged</option>
-                          <option value="missing_parts">Missing Parts</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block font-medium">Damage Fee (₱)</label>
-                        <input
-                          type="number"
-                          min={0}
-                          value={returnForm.damage_fee}
-                          onChange={(e) => setReturnForm({ ...returnForm, damage_fee: e.target.value })}
-                          className="mt-1 w-full rounded border border-[#E8D9CD] bg-white p-1.5"
-                        />
-                      </div>
-                      <div>
-                        <label className="block font-medium">Late Fee (₱)</label>
-                        <input
-                          type="number"
-                          min={0}
-                          value={returnForm.late_fee}
-                          onChange={(e) => setReturnForm({ ...returnForm, late_fee: e.target.value })}
-                          className="mt-1 w-full rounded border border-[#E8D9CD] bg-white p-1.5"
-                        />
-                      </div>
-                      <div>
-                        <label className="block font-medium">Deposit Action</label>
-                        <select
-                          value={returnForm.deposit_action}
-                          onChange={(e) =>
-                            setReturnForm({ ...returnForm, deposit_action: e.target.value })
-                          }
-                          className="mt-1 w-full rounded border border-[#E8D9CD] bg-white p-1.5"
-                        >
-                          <option value="refund_full">Refund Full</option>
-                          <option value="partial_deduction">Partial Deduction</option>
-                          <option value="forfeit">Forfeit Deposit</option>
-                        </select>
-                      </div>
-                      <div className="sm:col-span-4">
-                        <button
-                          type="submit"
-                          className="rounded-lg bg-[#302C2A] px-4 py-2 font-medium text-white"
-                        >
-                          Complete Return Inspection
-                        </button>
-                      </div>
-                    </form>
-                  )}
-                </div>
-              ))}
+                ))
+              )}
             </div>
           )}
 
@@ -389,14 +557,23 @@ export default function AdminDashboard({ onCatalogChanged }) {
                   <h3 className="font-editorial text-2xl font-semibold text-[#302C2A]">
                     {editingId ? 'Edit Equipment' : 'Add Equipment'}
                   </h3>
-                  <input
-                    type="text"
-                    required
-                    placeholder="Equipment Name (e.g. Sony A7 IV)"
-                    value={gearForm.name}
-                    onChange={(e) => setGearForm({ ...gearForm, name: e.target.value })}
-                    className="w-full rounded-lg border border-[#E8D9CD] px-3 py-2"
-                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      placeholder="Item Code (auto if blank)"
+                      value={gearForm.item_code}
+                      onChange={(e) => setGearForm({ ...gearForm, item_code: e.target.value })}
+                      className="rounded-lg border border-[#E8D9CD] px-3 py-2"
+                    />
+                    <input
+                      type="text"
+                      required
+                      placeholder="Equipment Name (e.g. Sony A7 IV)"
+                      value={gearForm.name}
+                      onChange={(e) => setGearForm({ ...gearForm, name: e.target.value })}
+                      className="rounded-lg border border-[#E8D9CD] px-3 py-2"
+                    />
+                  </div>
                   <div className="grid grid-cols-2 gap-2">
                     <input
                       type="text"
@@ -551,6 +728,7 @@ export default function AdminDashboard({ onCatalogChanged }) {
                   >
                     <div>
                       <p className="text-xs text-[#8B7468]">
+                        {item.item_code ? `${item.item_code} · ` : ''}
                         {item.brand} · {item.category} · {item.status}
                       </p>
                       <h4 className="font-editorial text-xl font-semibold text-[#302C2A]">
@@ -567,6 +745,7 @@ export default function AdminDashboard({ onCatalogChanged }) {
                         onClick={() => {
                           setEditingId(item.id);
                           setGearForm({
+                            item_code: item.item_code || '',
                             name: item.name || '',
                             brand: item.brand || '',
                             category: item.category || 'Mirrorless Cameras',
@@ -579,6 +758,7 @@ export default function AdminDashboard({ onCatalogChanged }) {
                             security_deposit: item.security_deposit ?? '',
                             total_quantity: item.total_quantity ?? 1,
                             available_quantity: item.available_quantity ?? 1,
+                            equipment_condition: item.equipment_condition || 'Excellent',
                             status: item.status || 'Available',
                             image_url: item.image_url || '',
                           });
@@ -613,7 +793,7 @@ export default function AdminDashboard({ onCatalogChanged }) {
                     <span className="ml-2 text-[#51443C]">{log.description}</span>
                   </div>
                   <span className="text-[#8B7468]">
-                    {log.admin_name || 'System'} · {new Date(log.created_at).toLocaleString()}
+                    {log.admin_name || 'System'} · {formatDateTime(log.created_at)}
                   </span>
                 </div>
               ))}

@@ -1,6 +1,29 @@
 import { useEffect, useMemo, useState } from 'react';
 import { apiRequest } from '../services/api';
 
+const FIXED_TIME_SLOTS = [
+  { value: '08:00', label: '8:00 AM' },
+  { value: '09:00', label: '9:00 AM' },
+  { value: '10:00', label: '10:00 AM' },
+  { value: '11:00', label: '11:00 AM' },
+  { value: '12:00', label: '12:00 PM' },
+  { value: '13:00', label: '1:00 PM' },
+  { value: '14:00', label: '2:00 PM' },
+  { value: '15:00', label: '3:00 PM' },
+  { value: '16:00', label: '4:00 PM' },
+  { value: '17:00', label: '5:00 PM' },
+  { value: '18:00', label: '6:00 PM' },
+  { value: '19:00', label: '7:00 PM' },
+  { value: '20:00', label: '8:00 PM' },
+  { value: '21:00', label: '9:00 PM' },
+  { value: '22:00', label: '10:00 PM' },
+  { value: '23:00', label: '11:00 PM' },
+];
+
+const TURNOVER_BUFFER_MS = 2 * 60 * 60 * 1000; // 2-hour buffer between bookings
+const GRACE_HOURS = 3; // Up to 27 hours (24h + 3h) still counts as 1 rental day
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+
 function buildMonthDays(year, monthIndex) {
   const firstDay = new Date(year, monthIndex, 1).getDay();
   const daysInMonth = new Date(year, monthIndex + 1, 0).getDate();
@@ -24,19 +47,58 @@ function isDateBlocked(dayDate, bookedRanges, unavailableForBooking) {
   });
 }
 
-function toLocalInputValue(dateObj) {
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${dateObj.getFullYear()}-${pad(dateObj.getMonth() + 1)}-${pad(dateObj.getDate())}T${pad(
-    dateObj.getHours()
-  )}:${pad(dateObj.getMinutes())}`;
+function hasRangeOverlap(startIso, endIso, bookedRanges, bufferMs = TURNOVER_BUFFER_MS) {
+  if (!startIso || !endIso || !bookedRanges?.length) return false;
+  const s = new Date(startIso).getTime();
+  const e = new Date(endIso).getTime();
+  if (Number.isNaN(s) || Number.isNaN(e) || e <= s) return false;
+  return bookedRanges.some((r) => {
+    const rs = new Date(r.start_date).getTime();
+    const re = new Date(r.end_date).getTime();
+    if (Number.isNaN(rs) || Number.isNaN(re)) return false;
+    return s < re + bufferMs && e > rs - bufferMs;
+  });
 }
 
-function computeRentalDays(startVal, endVal) {
-  if (!startVal || !endVal) return 0;
-  const diff = new Date(endVal).getTime() - new Date(startVal).getTime();
-  if (Number.isNaN(diff) || diff <= 0) return 0;
-  return Math.max(1, Math.ceil(diff / (1000 * 60 * 60 * 24)));
+function toDateInputValue(dateObj) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${dateObj.getFullYear()}-${pad(dateObj.getMonth() + 1)}-${pad(dateObj.getDate())}`;
 }
+
+function combineDateAndSlot(dateStr, slotStr) {
+  if (!dateStr || !slotStr) return '';
+  return `${dateStr}T${slotStr}:00`;
+}
+
+function computeRentalDays(startIso, endIso, graceHours = GRACE_HOURS) {
+  if (!startIso || !endIso) return 0;
+  const diffMs = new Date(endIso).getTime() - new Date(startIso).getTime();
+  if (Number.isNaN(diffMs) || diffMs <= 0) return 0;
+  const dayMs = 24 * 60 * 60 * 1000;
+  const graceMs = graceHours * 60 * 60 * 1000;
+  if (diffMs <= dayMs + graceMs) return 1;
+  return Math.max(1, Math.ceil((diffMs - graceMs) / dayMs));
+}
+
+function formatSlotSummary(dateStr, slotValue) {
+  if (!dateStr || !slotValue) return '';
+  const slotObj = FIXED_TIME_SLOTS.find((s) => s.value === slotValue);
+  const dateObj = new Date(`${dateStr}T${slotValue}:00`);
+  if (Number.isNaN(dateObj.getTime())) return `${dateStr} ${slotObj?.label || slotValue}`;
+  const formattedDate = dateObj.toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
+  return `${formattedDate} · ${slotObj?.label || slotValue}`;
+}
+
+const PAYMENT_INSTRUCTIONS = {
+  gcash: 'GCash · LENSORA Studio (0917-555-0194) — Include your full name in the transfer note.',
+  maya: 'Maya · LENSORA Studio (0918-555-0142) — Send upfront slot payment & enter reference.',
+  bank_transfer: 'BPI / UnionBank · LENSORA Gear Rental — Enter bank transfer reference after sending.',
+  cash: 'Cash · Settle upfront deposit at LENSORA Studio or upon courier handoff.',
+};
 
 export default function GearModal({
   gearId,
@@ -45,6 +107,7 @@ export default function GearModal({
   onClose,
   onRequireAuth,
   onBookingCreated,
+  onViewRentals,
 }) {
   const [details, setDetails] = useState(null);
   const [availability, setAvailability] = useState(null);
@@ -58,12 +121,17 @@ export default function GearModal({
   );
 
   const [form, setForm] = useState({
-    start_date: toLocalInputValue(tomorrow),
-    end_date: toLocalInputValue(threeDaysLater),
+    start_date: toDateInputValue(tomorrow),
+    start_slot: '09:00',
+    end_date: toDateInputValue(threeDaysLater),
+    end_slot: '18:00',
     quantity: 1,
     fulfillment_type: 'pickup',
     shipping_rate_id: '',
     delivery_address: '',
+    payment_method: 'gcash',
+    payment_plan: 'upfront', // 'upfront' | 'full' | 'later'
+    payment_reference: '',
     notes: '',
   });
 
@@ -89,7 +157,7 @@ export default function GearModal({
       setAvailability(null);
       setError('');
       setSuccess(null);
-      setForm((prev) => ({ ...prev, quantity: 1 }));
+      setForm((prev) => ({ ...prev, quantity: 1, payment_reference: '' }));
       try {
         const [detailRes, availRes] = await Promise.all([
           apiRequest(`/equipment/${gearId}`),
@@ -111,9 +179,33 @@ export default function GearModal({
     };
   }, [gearId]);
 
+  const startDateTime = useMemo(
+    () => combineDateAndSlot(form.start_date, form.start_slot),
+    [form.start_date, form.start_slot]
+  );
+  const endDateTime = useMemo(
+    () => combineDateAndSlot(form.end_date, form.end_slot),
+    [form.end_date, form.end_slot]
+  );
+
+  const isWithinSevenDays = useMemo(() => {
+    if (!startDateTime) return false;
+    const startMs = new Date(startDateTime).getTime();
+    if (Number.isNaN(startMs)) return false;
+    return startMs - Date.now() <= SEVEN_DAYS_MS;
+  }, [startDateTime]);
+
+  useEffect(() => {
+    if (isWithinSevenDays && form.payment_plan === 'later') {
+      setForm((prev) => ({ ...prev, payment_plan: 'upfront' }));
+    }
+  }, [isWithinSevenDays, form.payment_plan]);
+
   const pricing = useMemo(() => {
-    if (!details) return { days: 0, subtotal: 0, shipping: 0, deposit: 0, total: 0 };
-    const days = computeRentalDays(form.start_date, form.end_date);
+    if (!details) {
+      return { days: 0, subtotal: 0, shipping: 0, deposit: 0, total: 0, requiredUpfront: 0, payNowAmount: 0 };
+    }
+    const days = computeRentalDays(startDateTime, endDateTime);
     const qty = Math.max(1, Number(form.quantity) || 1);
     const subtotal = Number(details.daily_rate) * days * qty;
     let shipping = 0;
@@ -123,11 +215,34 @@ export default function GearModal({
     }
     const deposit = Number(details.security_deposit) * qty;
     const total = subtotal + shipping + deposit;
-    return { days, subtotal, shipping, deposit, total };
-  }, [details, form, deliveryOptions]);
+    const requiredUpfront = total > 0 ? Math.min(total, Math.max(1000, (subtotal + deposit) * 0.5)) : 0;
+
+    const effectivePlan = isWithinSevenDays && form.payment_plan === 'later' ? 'upfront' : form.payment_plan;
+    let payNowAmount = 0;
+    if (effectivePlan === 'upfront') payNowAmount = requiredUpfront;
+    else if (effectivePlan === 'full') payNowAmount = total;
+
+    return { days, subtotal, shipping, deposit, total, requiredUpfront, payNowAmount };
+  }, [
+    details,
+    startDateTime,
+    endDateTime,
+    form.quantity,
+    form.fulfillment_type,
+    form.shipping_rate_id,
+    form.payment_plan,
+    isWithinSevenDays,
+    deliveryOptions,
+  ]);
+
+  const overlappingDates = useMemo(
+    () => hasRangeOverlap(startDateTime, endDateTime, availability?.booked_ranges),
+    [startDateTime, endDateTime, availability?.booked_ranges]
+  );
 
   async function handleSubmit(e) {
     e.preventDefault();
+    if (submitting) return;
     setError('');
     setSuccess(null);
 
@@ -137,7 +252,7 @@ export default function GearModal({
     }
 
     if (pricing.days <= 0) {
-      setError('End date/time must be after start date/time.');
+      setError('End date and time slot must be after start date and time slot.');
       return;
     }
 
@@ -148,16 +263,26 @@ export default function GearModal({
         body: {
           equipment_id: details.id,
           quantity: Number(form.quantity),
-          start_date: form.start_date,
-          end_date: form.end_date,
+          start_date: startDateTime,
+          end_date: endDateTime,
           fulfillment_type: form.fulfillment_type,
           shipping_rate_id:
             form.fulfillment_type === 'delivery' ? Number(form.shipping_rate_id) : null,
           delivery_address: form.fulfillment_type === 'delivery' ? form.delivery_address : null,
+          payment_method: form.payment_method,
+          payment_reference: form.payment_reference.trim() || null,
+          required_upfront_amount: pricing.requiredUpfront,
+          amount_paid: pricing.payNowAmount,
           notes: form.notes,
         },
       });
-      setSuccess(res.booking);
+      setSuccess({
+        ...res.booking,
+        windowLabel: `${formatSlotSummary(form.start_date, form.start_slot)} → ${formatSlotSummary(
+          form.end_date,
+          form.end_slot
+        )}`,
+      });
       const updatedAvail = await apiRequest(`/equipment/${details.id}/availability`);
       setAvailability(updatedAvail);
       if (onBookingCreated) onBookingCreated(res.booking);
@@ -197,6 +322,58 @@ export default function GearModal({
           </button>
         </div>
 
+        {success && (
+          <div className="mt-5 rounded-xl border border-[#51443C]/30 bg-[#F1E9E0] p-4 text-[#302C2A]">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#8B7468]">
+                  Reservation Confirmed · Ref #{success.booking_ref}
+                </p>
+                <h4 className="font-editorial text-2xl font-semibold text-[#302C2A]">
+                  Booked Successfully — {success.equipment_name}
+                </h4>
+                <p className="mt-0.5 text-xs text-[#51443C]">{success.windowLabel}</p>
+              </div>
+              <span className="rounded-full bg-[#302C2A] px-3 py-1 text-[11px] font-semibold uppercase tracking-wider text-white">
+                Reserved
+              </span>
+            </div>
+
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-[#E8D9CD] pt-3 text-xs text-[#51443C]">
+              <div>
+                <span>
+                  Total Due: <strong>₱{Number(success.total_amount_due).toLocaleString()}</strong>
+                </span>
+                <span className="mx-2">·</span>
+                <span>
+                  Recorded Payment: <strong>₱{Number(success.amount_paid || 0).toLocaleString()}</strong>
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {onViewRentals && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onViewRentals();
+                    }}
+                    className="rounded-lg bg-[#302C2A] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#51443C]"
+                  >
+                    View in My Rentals
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setSuccess(null)}
+                  className="rounded-lg border border-[#E8D9CD] bg-white px-3 py-1.5 text-xs font-medium text-[#51443C] hover:bg-[#F7F3EE]"
+                >
+                  Book Another Slot
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {!loading && details && (
           <div className="mt-6 grid gap-8 lg:grid-cols-12">
             <div className="space-y-6 lg:col-span-7">
@@ -230,7 +407,7 @@ export default function GearModal({
                       Availability Calendar
                     </h4>
                     <p className="text-[11px] text-[#8B7468]">
-                      Shaded dates overlap existing reservations or unavailable status.
+                      Shaded dates overlap existing reservations (includes 2-hr turnover buffer).
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
@@ -339,9 +516,9 @@ export default function GearModal({
 
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div>
-                    <label className="block text-xs font-medium text-[#51443C]">Start Date &amp; Time</label>
+                    <label className="block text-xs font-medium text-[#51443C]">Start Date</label>
                     <input
-                      type="datetime-local"
+                      type="date"
                       required
                       value={form.start_date}
                       onChange={(e) => setForm({ ...form, start_date: e.target.value })}
@@ -349,16 +526,53 @@ export default function GearModal({
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-[#51443C]">End Date &amp; Time</label>
+                    <label className="block text-xs font-medium text-[#51443C]">Start Time Slot</label>
+                    <select
+                      value={form.start_slot}
+                      onChange={(e) => setForm({ ...form, start_slot: e.target.value })}
+                      className="mt-1 w-full rounded-lg border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
+                    >
+                      {FIXED_TIME_SLOTS.map((slot) => (
+                        <option key={slot.value} value={slot.value}>
+                          {slot.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="block text-xs font-medium text-[#51443C]">End Date</label>
                     <input
-                      type="datetime-local"
+                      type="date"
                       required
                       value={form.end_date}
                       onChange={(e) => setForm({ ...form, end_date: e.target.value })}
                       className="mt-1 w-full rounded-lg border border-[#E8D9CD] px-3 py-2 text-xs"
                     />
                   </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#51443C]">End Time Slot</label>
+                    <select
+                      value={form.end_slot}
+                      onChange={(e) => setForm({ ...form, end_slot: e.target.value })}
+                      className="mt-1 w-full rounded-lg border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
+                    >
+                      {FIXED_TIME_SLOTS.map((slot) => (
+                        <option key={slot.value} value={slot.value}>
+                          {slot.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
+
+                {overlappingDates && (
+                  <p className="rounded-lg bg-[#D7B8AE]/40 px-3 py-2 text-xs text-[#302C2A]">
+                    Selected time slot falls within a reservation or 2-hour turnover window—availability will be verified on submission.
+                  </p>
+                )}
 
                 <div>
                   <label className="block text-xs font-medium text-[#51443C]">
@@ -432,6 +646,57 @@ export default function GearModal({
                   </div>
                 )}
 
+                <div className="space-y-2.5 rounded-lg border border-[#E8D9CD] bg-[#F7F3EE] p-3">
+                  <label className="block text-xs font-semibold text-[#302C2A]">
+                    Payment Method &amp; Slot Security
+                  </label>
+                  <select
+                    value={form.payment_method}
+                    onChange={(e) => setForm({ ...form, payment_method: e.target.value })}
+                    className="w-full rounded-lg border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
+                  >
+                    <option value="gcash">GCash</option>
+                    <option value="maya">Maya</option>
+                    <option value="bank_transfer">Bank Transfer</option>
+                    <option value="cash">Cash on Pickup / Delivery</option>
+                  </select>
+                  <p className="text-[11px] text-[#8B7468]">
+                    {PAYMENT_INSTRUCTIONS[form.payment_method]}
+                  </p>
+
+                  <select
+                    value={form.payment_plan}
+                    onChange={(e) => setForm({ ...form, payment_plan: e.target.value })}
+                    className="w-full rounded-lg border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
+                  >
+                    <option value="upfront">
+                      Secure Slot Upfront (₱{pricing.requiredUpfront.toLocaleString()} — min ₱1,000 or 50%)
+                    </option>
+                    <option value="full">
+                      Pay Full Amount Now (₱{pricing.total.toLocaleString()})
+                    </option>
+                    <option value="later" disabled={isWithinSevenDays}>
+                      {isWithinSevenDays
+                        ? 'Pay Later Unavailable (Within 7 Days of Start)'
+                        : 'Pay at Studio / Courier (₱0 recorded now)'}
+                    </option>
+                  </select>
+
+                  <p className="text-[11px] text-[#8B7468]">
+                    {isWithinSevenDays
+                      ? 'Bookings within 7 days of rental start require an upfront slot deposit and cannot be cancelled self-serve.'
+                      : 'Cancellations are locked within 7 days of the rental start date to protect slot availability.'}
+                  </p>
+
+                  <input
+                    type="text"
+                    value={form.payment_reference}
+                    onChange={(e) => setForm({ ...form, payment_reference: e.target.value })}
+                    placeholder="Payment Ref / GCash or Bank ID (optional)"
+                    className="w-full rounded-lg border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
+                  />
+                </div>
+
                 <div>
                   <label className="block text-xs font-medium text-[#51443C]">Shoot Notes (Optional)</label>
                   <input
@@ -456,6 +721,10 @@ export default function GearModal({
                     <span>Refundable Security Deposit</span>
                     <span>₱{pricing.deposit.toLocaleString()}</span>
                   </div>
+                  <div className="flex justify-between text-[#51443C]">
+                    <span>Required Upfront (min ₱1,000 or 50%)</span>
+                    <span>₱{pricing.requiredUpfront.toLocaleString()}</span>
+                  </div>
                   <div className="flex justify-between border-t border-[#F1E9E0] pt-2 text-sm font-semibold text-[#302C2A]">
                     <span>Estimated Total</span>
                     <span>₱{pricing.total.toLocaleString()}</span>
@@ -465,15 +734,6 @@ export default function GearModal({
                 {error && (
                   <div className="rounded-lg bg-[#D7B8AE]/50 p-3 text-xs font-medium text-[#302C2A]">
                     {error}
-                  </div>
-                )}
-
-                {success && (
-                  <div className="rounded-lg bg-[#F1E9E0] p-3 text-xs text-[#302C2A]">
-                    <p className="font-semibold">Reservation Submitted ({success.booking_ref})</p>
-                    <p className="mt-0.5 text-[#51443C]">
-                      Total Due: ₱{Number(success.total_amount_due).toLocaleString()} · Status: Pending Approval
-                    </p>
                   </div>
                 )}
 
