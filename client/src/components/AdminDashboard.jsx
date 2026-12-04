@@ -25,6 +25,7 @@ const STATUSES = ['Available', 'Fully Rented', 'Maintenance', 'Inactive'];
 const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/jpg', 'image/png'];
 const ALLOWED_IMAGE_EXTS = ['.jpg', '.jpeg', '.png'];
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_SAMPLE_SHOTS = 6;
 const ITEMS_PER_PAGE = 8;
 
 const EMPTY_GEAR = {
@@ -45,6 +46,7 @@ const EMPTY_GEAR = {
   equipment_condition: 'Excellent',
   status: 'Available',
   image_url: '',
+  sample_shots: [],
 };
 
 const NAV_ITEMS = [
@@ -176,6 +178,13 @@ export default function AdminDashboard({ onCatalogChanged }) {
 
   function resetGearEditor() {
     if (localPreviewUrl) URL.revokeObjectURL(localPreviewUrl);
+    if (Array.isArray(gearForm.sample_shots)) {
+      for (const shot of gearForm.sample_shots) {
+        if (shot?.previewUrl?.startsWith('blob:')) {
+          URL.revokeObjectURL(shot.previewUrl);
+        }
+      }
+    }
     setEditingId(null);
     setGearForm(EMPTY_GEAR);
     setSelectedFile(null);
@@ -183,7 +192,7 @@ export default function AdminDashboard({ onCatalogChanged }) {
     setUploadError('');
   }
 
-  function beginEditGear(item) {
+  async function beginEditGear(item) {
     if (localPreviewUrl) URL.revokeObjectURL(localPreviewUrl);
     setEditingId(item.id);
     setSelectedFile(null);
@@ -209,8 +218,27 @@ export default function AdminDashboard({ onCatalogChanged }) {
       equipment_condition: item.equipment_condition || 'Excellent',
       status: item.status || 'Available',
       image_url: item.image_url || '',
+      sample_shots: [],
     });
     setSection('equipment');
+
+    try {
+      const detailRes = await apiRequest(`/admin/equipment/${item.id}/details`);
+      const existingShots = Array.isArray(detailRes?.sample_shots)
+        ? detailRes.sample_shots.slice(0, MAX_SAMPLE_SHOTS).map((shot) => ({
+            id: `db-${shot.id}`,
+            name: shot.caption || shot.photo_type || 'Sample shot',
+            previewUrl: '',
+            file: null,
+            url: shot.image_url,
+            photo_type: shot.photo_type || 'Sample Shot',
+            caption: shot.caption || '',
+          }))
+        : [];
+      setGearForm((prev) => ({ ...prev, sample_shots: existingShots }));
+    } catch {
+      // Keep editor usable even if details lookup fails
+    }
   }
 
   function handleFileInputChange(e) {
@@ -239,6 +267,24 @@ export default function AdminDashboard({ onCatalogChanged }) {
     setGearForm((prev) => ({ ...prev, image_url: '' }));
   }
 
+  async function uploadFileToServer(file) {
+    const formData = new FormData();
+    formData.append('image', file);
+
+    const token = getAuthToken();
+    const baseUrl = (import.meta.env.VITE_API_BASE_URL || '/api').replace(/\/+$/, '');
+    const res = await fetch(`${baseUrl}/admin/equipment/upload-image`, {
+      method: 'POST',
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      body: formData,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Image upload failed (${res.status})`);
+    }
+    return data.image_url;
+  }
+
   async function uploadSelectedFileIfNeeded() {
     if (!selectedFile) {
       return gearForm.image_url ? String(gearForm.image_url).trim() : '';
@@ -246,24 +292,39 @@ export default function AdminDashboard({ onCatalogChanged }) {
 
     setUploadingImage(true);
     try {
-      const formData = new FormData();
-      formData.append('image', selectedFile);
-
-      const token = getAuthToken();
-      const baseUrl = (import.meta.env.VITE_API_BASE_URL || '/api').replace(/\/+$/, '');
-      const res = await fetch(`${baseUrl}/admin/equipment/upload-image`, {
-        method: 'POST',
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-        body: formData,
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.error || `Image upload failed (${res.status})`);
-      }
-      return data.image_url;
+      return await uploadFileToServer(selectedFile);
     } finally {
       setUploadingImage(false);
     }
+  }
+
+  async function resolveSampleShotsPayload(shots) {
+    const list = Array.isArray(shots) ? shots.slice(0, MAX_SAMPLE_SHOTS) : [];
+    const resolved = [];
+
+    for (const shot of list) {
+      if (shot?.file) {
+        const uploadedUrl = await uploadFileToServer(shot.file);
+        if (uploadedUrl) {
+          resolved.push({
+            image_url: uploadedUrl,
+            photo_type: shot.photo_type || 'Sample Shot',
+            caption: shot.caption || null,
+          });
+        }
+      } else {
+        const existingUrl = String(shot?.url || shot?.image_url || '').trim();
+        if (existingUrl) {
+          resolved.push({
+            image_url: existingUrl,
+            photo_type: shot.photo_type || 'Sample Shot',
+            caption: shot.caption || null,
+          });
+        }
+      }
+    }
+
+    return resolved.slice(0, MAX_SAMPLE_SHOTS);
   }
 
   async function handleGearSave(e) {
@@ -272,6 +333,7 @@ export default function AdminDashboard({ onCatalogChanged }) {
     setUploadError('');
     try {
       const finalImageUrl = await uploadSelectedFileIfNeeded();
+      const finalSampleShots = await resolveSampleShotsPayload(gearForm.sample_shots);
       const cleanCode =
         gearForm.item_code?.trim() || generateItemCode(gearForm.brand, gearForm.name);
       const totalQty = Math.max(1, Number(gearForm.total_quantity) || 1);
@@ -288,6 +350,7 @@ export default function AdminDashboard({ onCatalogChanged }) {
         total_quantity: totalQty,
         available_quantity: availQty,
         image_url: finalImageUrl,
+        sample_shots: finalSampleShots,
         is_active: gearForm.status === 'Inactive' ? 0 : 1,
       };
 

@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { resolveMediaUrl } from '../../services/api';
 
+const MAX_SAMPLE_SHOTS = 6;
+
 const ACCESSORY_PRESETS = [
   'Camera Strap',
   'Battery',
@@ -8,6 +10,15 @@ const ACCESSORY_PRESETS = [
   'Camera Bag',
   'Lens Cap',
 ];
+
+function detectAspectRatioFromDimensions(width, height) {
+  if (!width || !height) return '3:4';
+  return Number(width) > Number(height) ? '4:3' : '3:4';
+}
+
+function getAspectClass(ratio) {
+  return ratio === '4:3' ? 'aspect-[4/3]' : 'aspect-[3/4]';
+}
 
 function getItemStatusMeta(item) {
   const total = Number(item.total_quantity || 0);
@@ -92,6 +103,9 @@ export default function AdminEquipmentTab({
   const [isDragging, setIsDragging] = useState(false);
   const [openMenuId, setOpenMenuId] = useState(null);
   const [imageLoadError, setImageLoadError] = useState(false);
+  const [sampleUrlInput, setSampleUrlInput] = useState('');
+  const [sampleRatioInput, setSampleRatioInput] = useState('3:4');
+  const [sampleShotNotice, setSampleShotNotice] = useState('');
 
   useEffect(() => {
     if (editingId) {
@@ -147,6 +161,8 @@ export default function AdminEquipmentTab({
       .filter(Boolean);
   }, [gearForm.included_accessories]);
 
+  const sampleShots = Array.isArray(gearForm.sample_shots) ? gearForm.sample_shots : [];
+
   function toggleAccessory(label) {
     const exists = selectedAccessories.some(
       (acc) => acc.toLowerCase() === label.toLowerCase()
@@ -155,6 +171,130 @@ export default function AdminEquipmentTab({
       ? selectedAccessories.filter((acc) => acc.toLowerCase() !== label.toLowerCase())
       : [...selectedAccessories, label];
     setGearForm((prev) => ({ ...prev, included_accessories: next.join(', ') }));
+  }
+
+  function readImageAspectRatio(src) {
+    return new Promise((resolve) => {
+      if (!src) {
+        resolve('3:4');
+        return;
+      }
+      const img = new Image();
+      img.onload = () => {
+        resolve(detectAspectRatioFromDimensions(img.naturalWidth, img.naturalHeight));
+      };
+      img.onerror = () => resolve('3:4');
+      img.src = src;
+    });
+  }
+
+  async function handleSampleFilesChange(e) {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (!files.length) return;
+
+    const remaining = Math.max(0, MAX_SAMPLE_SHOTS - sampleShots.length);
+    if (remaining <= 0) {
+      setSampleShotNotice(`Maximum of ${MAX_SAMPLE_SHOTS} sample shots reached.`);
+      return;
+    }
+
+    const accepted = files.slice(0, remaining);
+    if (files.length > remaining) {
+      setSampleShotNotice(
+        `Only ${remaining} more photo${remaining === 1 ? '' : 's'} allowed (max ${MAX_SAMPLE_SHOTS}).`
+      );
+    } else {
+      setSampleShotNotice('');
+    }
+
+    const added = await Promise.all(
+      accepted.map(async (file) => {
+        const previewUrl = URL.createObjectURL(file);
+        const detectedRatio = await readImageAspectRatio(previewUrl);
+        return {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          name: file.name,
+          previewUrl,
+          file,
+          url: '',
+          aspect_ratio: detectedRatio,
+          photo_type: detectedRatio === '4:3' ? 'Landscape' : 'Portrait',
+          caption: '',
+        };
+      })
+    );
+
+    setGearForm((prev) => ({
+      ...prev,
+      sample_shots: [
+        ...(Array.isArray(prev.sample_shots) ? prev.sample_shots : []),
+        ...added,
+      ].slice(0, MAX_SAMPLE_SHOTS),
+    }));
+  }
+
+  async function handleAddSampleUrl() {
+    const cleanUrl = sampleUrlInput.trim();
+    if (!cleanUrl) return;
+    if (sampleShots.length >= MAX_SAMPLE_SHOTS) {
+      setSampleShotNotice(`Maximum of ${MAX_SAMPLE_SHOTS} sample shots reached.`);
+      return;
+    }
+    setSampleShotNotice('');
+
+    const resolvedSrc = resolveMediaUrl(cleanUrl) || cleanUrl;
+    const detectedRatio =
+      sampleRatioInput || (await readImageAspectRatio(resolvedSrc));
+
+    setGearForm((prev) => ({
+      ...prev,
+      sample_shots: [
+        ...(Array.isArray(prev.sample_shots) ? prev.sample_shots : []),
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          name: 'Sample shot URL',
+          previewUrl: cleanUrl,
+          file: null,
+          url: cleanUrl,
+          aspect_ratio: detectedRatio,
+          photo_type: detectedRatio === '4:3' ? 'Landscape' : 'Portrait',
+          caption: '',
+        },
+      ].slice(0, MAX_SAMPLE_SHOTS),
+    }));
+    setSampleUrlInput('');
+  }
+
+  function handleChangeShotRatio(shotId, nextRatio) {
+    setGearForm((prev) => ({
+      ...prev,
+      sample_shots: (Array.isArray(prev.sample_shots) ? prev.sample_shots : []).map(
+        (shot) =>
+          shot.id === shotId
+            ? {
+                ...shot,
+                aspect_ratio: nextRatio,
+                photo_type: nextRatio === '4:3' ? 'Landscape' : 'Portrait',
+              }
+            : shot
+      ),
+    }));
+  }
+
+  function handleRemoveSampleShot(shotId) {
+    setSampleShotNotice('');
+    setGearForm((prev) => {
+      const current = Array.isArray(prev.sample_shots) ? prev.sample_shots : [];
+      const target = current.find((s) => s.id === shotId);
+      if (target?.previewUrl?.startsWith('blob:')) {
+        URL.revokeObjectURL(target.previewUrl);
+      }
+      return {
+        ...prev,
+        sample_shots: current.filter((s) => s.id !== shotId),
+      };
+    });
   }
 
   function handleDropFile(e) {
@@ -166,6 +306,8 @@ export default function AdminEquipmentTab({
   }
 
   function handleCancelForm() {
+    setSampleShotNotice('');
+    setSampleUrlInput('');
     onResetEditor();
     setFormMode(false);
   }
@@ -401,6 +543,120 @@ export default function AdminEquipmentTab({
                   className="w-full rounded-xl border border-[#E8D9CD] bg-white px-3.5 py-2 text-xs text-[#302C2A] placeholder:text-[#A8968B] focus:border-[#302C2A] focus:outline-none"
                 />
               </div>
+            </div>
+
+            {/* Sample Shots (Up to 6 · 3:4 Portrait or 4:3 Landscape) */}
+            <div className="rounded-2xl border border-[#E8D9CD] bg-[#FBF8F4] p-5">
+              <div className="flex items-center justify-between">
+                <span className="text-sm font-semibold text-[#302C2A]">
+                  Sample Shots (Shot on This Camera)
+                </span>
+                <span className="text-xs font-medium text-[#8B7468]">
+                  {sampleShots.length}/{MAX_SAMPLE_SHOTS} max
+                </span>
+              </div>
+              <p className="mt-1 text-xs text-[#8B7468]">
+                Upload up to 6 photos in 3:4 (portrait) or 4:3 (landscape) framing.
+              </p>
+
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <label
+                  className={`inline-flex cursor-pointer items-center justify-center rounded-xl border border-[#E8D9CD] bg-white px-3.5 py-2 text-xs font-medium text-[#302C2A] hover:bg-[#F7F3EE] ${
+                    sampleShots.length >= MAX_SAMPLE_SHOTS
+                      ? 'pointer-events-none opacity-50'
+                      : ''
+                  }`}
+                >
+                  <span>Upload Photos</span>
+                  <input
+                    type="file"
+                    accept=".png,.jpg,.jpeg,image/png,image/jpeg"
+                    multiple
+                    disabled={sampleShots.length >= MAX_SAMPLE_SHOTS}
+                    onChange={handleSampleFilesChange}
+                    className="hidden"
+                  />
+                </label>
+
+                <select
+                  value={sampleRatioInput}
+                  onChange={(e) => setSampleRatioInput(e.target.value)}
+                  disabled={sampleShots.length >= MAX_SAMPLE_SHOTS}
+                  className="rounded-xl border border-[#E8D9CD] bg-white px-3 py-2 text-xs text-[#302C2A] focus:border-[#302C2A] focus:outline-none disabled:opacity-50"
+                >
+                  <option value="3:4">3:4 (Portrait)</option>
+                  <option value="4:3">4:3 (Landscape)</option>
+                </select>
+
+                <div className="flex min-w-[160px] flex-1 items-center gap-2">
+                  <input
+                    type="text"
+                    value={sampleUrlInput}
+                    onChange={(e) => setSampleUrlInput(e.target.value)}
+                    placeholder="Paste sample photo URL..."
+                    disabled={sampleShots.length >= MAX_SAMPLE_SHOTS}
+                    className="min-w-0 flex-1 rounded-xl border border-[#E8D9CD] bg-white px-3 py-2 text-xs text-[#302C2A] placeholder:text-[#A8968B] focus:border-[#302C2A] focus:outline-none disabled:opacity-50"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddSampleUrl}
+                    disabled={
+                      sampleShots.length >= MAX_SAMPLE_SHOTS || !sampleUrlInput.trim()
+                    }
+                    className="shrink-0 rounded-xl border border-[#E8D9CD] bg-white px-3 py-2 text-xs font-medium text-[#302C2A] hover:bg-[#F7F3EE] disabled:opacity-50"
+                  >
+                    Add
+                  </button>
+                </div>
+              </div>
+
+              {sampleShotNotice && (
+                <p className="mt-2 text-xs text-[#B46555]">{sampleShotNotice}</p>
+              )}
+
+              {sampleShots.length > 0 && (
+                <div className="mt-3.5 grid grid-cols-3 items-start gap-2.5">
+                  {sampleShots.map((shot) => {
+                    const src = shot.previewUrl || resolveMediaUrl(shot.url || shot.image_url);
+                    const ratio = shot.aspect_ratio === '4:3' ? '4:3' : '3:4';
+                    return (
+                      <div
+                        key={shot.id}
+                        className="space-y-1.5 rounded-xl border border-[#E8D9CD] bg-white p-1.5"
+                      >
+                        <div
+                          className={`relative w-full overflow-hidden rounded-lg bg-[#F7F3EE] ${getAspectClass(
+                            ratio
+                          )}`}
+                        >
+                          <img
+                            src={src}
+                            alt={shot.name || 'Sample shot'}
+                            className="h-full w-full object-cover"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveSampleShot(shot.id)}
+                            title="Remove sample shot"
+                            className="absolute right-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-[#302C2A]/90 text-[11px] leading-none text-white hover:bg-[#302C2A]"
+                          >
+                            ×
+                          </button>
+                        </div>
+
+                        <select
+                          value={ratio}
+                          onChange={(e) => handleChangeShotRatio(shot.id, e.target.value)}
+                          className="w-full rounded-lg border border-[#E8D9CD] bg-[#FBF8F4] px-2 py-1 text-[11px] text-[#302C2A] focus:border-[#302C2A] focus:outline-none"
+                        >
+                          <option value="3:4">3:4 Portrait</option>
+                          <option value="4:3">4:3 Landscape</option>
+                        </select>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
 
@@ -747,7 +1003,6 @@ export default function AdminEquipmentTab({
         </button>
       </div>
 
-      {/* Consistent-Height Filter & Search Toolbar */}
       <div className="flex flex-wrap items-center gap-2.5">
         <input
           type="text"

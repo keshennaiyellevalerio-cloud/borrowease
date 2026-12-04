@@ -9,6 +9,8 @@ const { authenticateToken } = require('./auth');
 const UPLOAD_DIR = path.join(__dirname, '..', 'uploads', 'equipment');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
+const MAX_SAMPLE_SHOTS = 6;
+
 const ALLOWED_MIME_TYPES = {
   'image/jpeg': '.jpg',
   'image/jpg': '.jpg',
@@ -94,6 +96,28 @@ async function logActivity(actorId, action, description) {
   }
 }
 
+async function replaceEquipmentSampleShots(equipmentId, shots) {
+  const list = Array.isArray(shots) ? shots.slice(0, MAX_SAMPLE_SHOTS) : [];
+  await pool.query('DELETE FROM sample_shots WHERE equipment_id = ?', [equipmentId]);
+
+  for (const shot of list) {
+    const rawUrl = typeof shot === 'string' ? shot : shot?.image_url || shot?.url;
+    const cleanUrl = rawUrl ? String(rawUrl).trim() : '';
+    if (!cleanUrl) continue;
+
+    const cleanType = String(shot?.photo_type || '').trim();
+    const safePhotoType =
+      !cleanType || cleanType.toLowerCase() === 'sample shot'
+        ? 'Portrait'
+        : cleanType;
+
+    await pool.query(
+      'INSERT INTO sample_shots (equipment_id, photo_type, caption, image_url) VALUES (?, ?, ?, ?)',
+      [equipmentId, safePhotoType, shot?.caption || null, cleanUrl]
+    );
+  }
+}
+
 router.use(authenticateToken, requireAdmin);
 
 // POST /api/admin/equipment/upload-image
@@ -155,7 +179,7 @@ router.get('/overview', async (req, res) => {
     );
 
     const [popularGear] = await pool.query(
-      `SELECT e.id, e.name, e.brand, e.category, e.available_quantity, e.total_quantity,
+      `SELECT e.id, e.name, e.brand, e.category, e.image_url, e.available_quantity, e.total_quantity,
               COUNT(bd.id) AS rental_count
        FROM equipment e
        LEFT JOIN booking_details bd ON bd.equipment_id = e.id
@@ -166,7 +190,7 @@ router.get('/overview', async (req, res) => {
     );
 
     const [lowAvailabilityGear] = await pool.query(
-      `SELECT id, item_code, name, brand, category, available_quantity, total_quantity, status
+      `SELECT id, item_code, name, brand, category, image_url, available_quantity, total_quantity, status
        FROM equipment
        WHERE is_active = 1
          AND (available_quantity <= 1 OR available_quantity < total_quantity)
@@ -277,7 +301,8 @@ router.get('/equipment/:id/details', async (req, res) => {
       `SELECT id, photo_type, caption, image_url, created_at
        FROM sample_shots
        WHERE equipment_id = ?
-       ORDER BY id DESC`,
+       ORDER BY id ASC
+       LIMIT 6`,
       [gearId]
     );
 
@@ -314,6 +339,7 @@ router.post('/equipment', async (req, res) => {
       equipment_condition = 'Excellent',
       status = 'Available',
       image_url,
+      sample_shots,
     } = req.body;
 
     if (!item_code || !brand || !name || !category || daily_rate === undefined) {
@@ -354,6 +380,10 @@ router.post('/equipment', async (req, res) => {
         cleanImage,
       ]
     );
+
+    if (Array.isArray(sample_shots)) {
+      await replaceEquipmentSampleShots(result.insertId, sample_shots);
+    }
 
     await logActivity(
       req.user.id,
@@ -397,6 +427,7 @@ router.put('/equipment/:id', async (req, res) => {
       status,
       image_url,
       is_active = 1,
+      sample_shots,
     } = req.body;
 
     const nextTotal = total_quantity !== undefined ? Math.max(1, Number(total_quantity)) : existing.total_quantity;
@@ -439,6 +470,10 @@ router.put('/equipment/:id', async (req, res) => {
         gearId,
       ]
     );
+
+    if (Array.isArray(sample_shots)) {
+      await replaceEquipmentSampleShots(gearId, sample_shots);
+    }
 
     const targetLabel = `${(name || existing.name).trim()} (#${gearId})`;
     const changes = [];
@@ -512,11 +547,24 @@ router.post('/equipment/:id/sample-shots', async (req, res) => {
     if (!image_url) {
       return res.status(400).json({ error: 'Image URL is required' });
     }
+
+    const [[countRow]] = await pool.query(
+      'SELECT COUNT(*) AS cnt FROM sample_shots WHERE equipment_id = ?',
+      [gearId]
+    );
+    if (Number(countRow?.cnt || 0) >= MAX_SAMPLE_SHOTS) {
+      return res.status(400).json({ error: `Maximum of ${MAX_SAMPLE_SHOTS} sample shots allowed per camera.` });
+    }
+
+    const cleanType = String(photo_type || '').trim();
+    const safePhotoType =
+      !cleanType || cleanType.toLowerCase() === 'sample shot' ? 'Portrait' : cleanType;
+
     const [result] = await pool.query(
       'INSERT INTO sample_shots (equipment_id, photo_type, caption, image_url) VALUES (?, ?, ?, ?)',
-      [gearId, photo_type, caption || null, image_url.trim()]
+      [gearId, safePhotoType, caption || null, image_url.trim()]
     );
-    await logActivity(req.user.id, 'Added Sample Shot', `Added ${photo_type} sample shot for gear #${gearId}`);
+    await logActivity(req.user.id, 'Added Sample Shot', `Added ${safePhotoType} sample shot for gear #${gearId}`);
     res.status(201).json({ id: result.insertId, message: 'Sample shot added' });
   } catch (err) {
     console.error('Add sample shot error:', err);
@@ -534,7 +582,7 @@ router.get('/bookings', async (req, res) => {
         b.*,
         u.full_name AS customer_name, u.email AS customer_email, u.phone_number AS customer_phone,
         bd.equipment_id, bd.quantity,
-        e.name AS equipment_name, e.brand AS equipment_brand,
+        e.name AS equipment_name, e.brand AS equipment_brand, e.image_url AS equipment_image,
         p.id AS payment_id, p.amount_paid, p.payment_method, p.payment_status, p.notes AS payment_notes,
         sd.deposit_amount, sd.refund_amount, sd.refund_status
        FROM bookings b

@@ -24,6 +24,16 @@ const TURNOVER_BUFFER_MS = 2 * 60 * 60 * 1000; // 2-hour buffer between bookings
 const GRACE_HOURS = 3; // Up to 27 hours (24h + 3h) still counts as 1 rental day
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
+function getShotAspectClass(shot) {
+  const explicit = shot?.aspect_ratio;
+  if (explicit === '4:3' || explicit === '3:4') {
+    return explicit === '4:3' ? 'aspect-[4/3]' : 'aspect-[3/4]';
+  }
+  const typeLower = String(shot?.photo_type || '').toLowerCase();
+  if (typeLower.includes('landscape')) return 'aspect-[4/3]';
+  return 'aspect-[3/4]';
+}
+
 function buildMonthDays(year, monthIndex) {
   const firstDay = new Date(year, monthIndex, 1).getDay();
   const daysInMonth = new Date(year, monthIndex + 1, 0).getDate();
@@ -38,8 +48,22 @@ function buildMonthDays(year, monthIndex) {
 function isDateBlocked(dayDate, bookedRanges, unavailableForBooking) {
   if (!dayDate) return false;
   if (unavailableForBooking) return true;
-  const dayStart = new Date(dayDate.getFullYear(), dayDate.getMonth(), dayDate.getDate(), 0, 0, 0).getTime();
-  const dayEnd = new Date(dayDate.getFullYear(), dayDate.getMonth(), dayDate.getDate(), 23, 59, 59).getTime();
+  const dayStart = new Date(
+    dayDate.getFullYear(),
+    dayDate.getMonth(),
+    dayDate.getDate(),
+    0,
+    0,
+    0
+  ).getTime();
+  const dayEnd = new Date(
+    dayDate.getFullYear(),
+    dayDate.getMonth(),
+    dayDate.getDate(),
+    23,
+    59,
+    59
+  ).getTime();
   return (bookedRanges || []).some((range) => {
     const start = new Date(range.start_date).getTime();
     const end = new Date(range.end_date).getTime();
@@ -138,17 +162,19 @@ export default function GearModal({
     shipping_rate_id: '',
     delivery_address: '',
     payment_method: 'gcash',
-    payment_plan: 'upfront', // 'upfront' | 'full' | 'later'
+    payment_option: 'full',
     payment_reference: '',
     notes: '',
   });
 
+  const [calendarBase, setCalendarBase] = useState(() => {
+    const d = new Date(tomorrow);
+    return new Date(d.getFullYear(), d.getMonth(), 1);
+  });
+  const [activeShot, setActiveShot] = useState(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
-  const [success, setSuccess] = useState(null);
-
-  const now = new Date();
-  const [calMonth, setCalMonth] = useState({ year: now.getFullYear(), month: now.getMonth() });
+  const [createdBooking, setCreatedBooking] = useState(null);
 
   useEffect(() => {
     if (deliveryOptions.length > 0 && !form.shipping_rate_id) {
@@ -158,611 +184,562 @@ export default function GearModal({
 
   useEffect(() => {
     if (!gearId) return;
-    let active = true;
-    async function loadData() {
-      setLoading(true);
-      setDetails(null);
-      setAvailability(null);
-      setError('');
-      setSuccess(null);
-      setForm((prev) => ({ ...prev, quantity: 1, payment_reference: '' }));
-      try {
-        const [detailRes, availRes] = await Promise.all([
-          apiRequest(`/equipment/${gearId}`),
-          apiRequest(`/equipment/${gearId}/availability`),
-        ]);
-        if (active) {
-          setDetails(detailRes);
-          setAvailability(availRes);
-        }
-      } catch (err) {
-        if (active) setError(err.message || 'Failed to load camera details');
-      } finally {
-        if (active) setLoading(false);
-      }
-    }
-    loadData();
+    let cancelled = false;
+    setLoading(true);
+    setError('');
+    setCreatedBooking(null);
+    setActiveShot(null);
+
+    Promise.all([
+      apiRequest(`/equipment/${gearId}`),
+      apiRequest(`/equipment/${gearId}/availability`),
+    ])
+      .then(([eqRes, availRes]) => {
+        if (cancelled) return;
+        setDetails(eqRes || null);
+        setAvailability(availRes || null);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err.message || 'Failed to load camera details');
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
     return () => {
-      active = false;
+      cancelled = true;
     };
   }, [gearId]);
 
-  const startDateTime = useMemo(
-    () => combineDateAndSlot(form.start_date, form.start_slot),
-    [form.start_date, form.start_slot]
+  if (!gearId) return null;
+
+  const gear = details?.equipment || details || {};
+  const bookedRanges = availability?.booked_ranges || details?.booked_ranges || [];
+  const unavailableForBooking =
+    Boolean(availability?.unavailable_for_booking) ||
+    Number(gear.available_quantity || 0) <= 0 ||
+    ['Inactive', 'Unavailable', 'Under Maintenance', 'Damaged'].includes(gear.status);
+
+  const sampleShots = Array.isArray(details?.sample_shots)
+    ? details.sample_shots.slice(0, 6)
+    : Array.isArray(gear?.sample_shots)
+    ? gear.sample_shots.slice(0, 6)
+    : [];
+
+  const startIso = combineDateAndSlot(form.start_date, form.start_slot);
+  const endIso = combineDateAndSlot(form.end_date, form.end_slot);
+  const rentalDays = computeRentalDays(startIso, endIso);
+  const qty = Math.max(1, Number(form.quantity) || 1);
+  const dailyRate = Number(gear.daily_rate || 0);
+  const depositPerUnit = Number(gear.security_deposit || 0);
+  const rentalSubtotal = rentalDays * dailyRate * qty;
+  const depositTotal = depositPerUnit * qty;
+
+  const selectedDelivery = deliveryOptions.find(
+    (opt) => String(opt.id) === String(form.shipping_rate_id)
   );
-  const endDateTime = useMemo(
-    () => combineDateAndSlot(form.end_date, form.end_slot),
-    [form.end_date, form.end_slot]
-  );
+  const shippingFee =
+    form.fulfillment_type === 'delivery' ? Number(selectedDelivery?.fee_amount || 0) : 0;
 
-  const isWithinSevenDays = useMemo(() => {
-    if (!startDateTime) return false;
-    const startMs = new Date(startDateTime).getTime();
-    if (Number.isNaN(startMs)) return false;
-    return startMs - Date.now() <= SEVEN_DAYS_MS;
-  }, [startDateTime]);
+  const estimatedTotal = rentalSubtotal + shippingFee + depositTotal;
+  const isWithinSevenDays =
+    startIso && new Date(startIso).getTime() - Date.now() <= SEVEN_DAYS_MS;
+  const minUpfront = Math.max(1000, Math.round(estimatedTotal * 0.5));
+  const upfrontDue =
+    isWithinSevenDays || form.payment_option === 'upfront' ? minUpfront : estimatedTotal;
 
-  useEffect(() => {
-    if (isWithinSevenDays && form.payment_plan === 'later') {
-      setForm((prev) => ({ ...prev, payment_plan: 'upfront' }));
-    }
-  }, [isWithinSevenDays, form.payment_plan]);
-
-  const pricing = useMemo(() => {
-    if (!details) {
-      return { days: 0, subtotal: 0, shipping: 0, deposit: 0, total: 0, requiredUpfront: 0, payNowAmount: 0 };
-    }
-    const days = computeRentalDays(startDateTime, endDateTime);
-    const qty = Math.max(1, Number(form.quantity) || 1);
-    const subtotal = Number(details.daily_rate) * days * qty;
-    let shipping = 0;
-    if (form.fulfillment_type === 'delivery') {
-      const rateObj = deliveryOptions.find((r) => String(r.id) === String(form.shipping_rate_id));
-      shipping = rateObj ? Number(rateObj.fee_amount) : 0;
-    }
-    const deposit = Number(details.security_deposit) * qty;
-    const total = subtotal + shipping + deposit;
-    const requiredUpfront = total > 0 ? Math.min(total, Math.max(1000, (subtotal + deposit) * 0.5)) : 0;
-
-    const effectivePlan = isWithinSevenDays && form.payment_plan === 'later' ? 'upfront' : form.payment_plan;
-    let payNowAmount = 0;
-    if (effectivePlan === 'upfront') payNowAmount = requiredUpfront;
-    else if (effectivePlan === 'full') payNowAmount = total;
-
-    return { days, subtotal, shipping, deposit, total, requiredUpfront, payNowAmount };
-  }, [
-    details,
-    startDateTime,
-    endDateTime,
-    form.quantity,
-    form.fulfillment_type,
-    form.shipping_rate_id,
-    form.payment_plan,
-    isWithinSevenDays,
-    deliveryOptions,
-  ]);
-
-  const overlappingDates = useMemo(
-    () => hasRangeOverlap(startDateTime, endDateTime, availability?.booked_ranges),
-    [startDateTime, endDateTime, availability?.booked_ranges]
-  );
+  const overlapDetected = hasRangeOverlap(startIso, endIso, bookedRanges);
+  const year = calendarBase.getFullYear();
+  const monthIndex = calendarBase.getMonth();
+  const monthDays = buildMonthDays(year, monthIndex);
+  const monthLabel = calendarBase.toLocaleDateString('en-US', {
+    month: 'long',
+    year: 'numeric',
+  });
 
   async function handleSubmit(e) {
     e.preventDefault();
-    if (submitting) return;
     setError('');
-    setSuccess(null);
 
     if (!currentUser) {
-      onRequireAuth();
+      if (onRequireAuth) onRequireAuth();
       return;
     }
 
-    if (pricing.days <= 0) {
-      setError('End date and time slot must be after start date and time slot.');
+    if (unavailableForBooking) {
+      setError('This camera is currently unavailable for booking.');
+      return;
+    }
+
+    if (rentalDays <= 0) {
+      setError('End date/time must be after start date/time.');
+      return;
+    }
+
+    if (overlapDetected) {
+      setError('Selected dates overlap an existing booking or 2-hour turnover buffer.');
       return;
     }
 
     setSubmitting(true);
     try {
-      const res = await apiRequest('/bookings', {
-        method: 'POST',
-        body: {
-          equipment_id: details.id,
-          quantity: Number(form.quantity),
-          start_date: startDateTime,
-          end_date: endDateTime,
-          fulfillment_type: form.fulfillment_type,
-          shipping_rate_id:
-            form.fulfillment_type === 'delivery' ? Number(form.shipping_rate_id) : null,
-          delivery_address: form.fulfillment_type === 'delivery' ? form.delivery_address : null,
-          payment_method: form.payment_method,
-          payment_reference: form.payment_reference.trim() || null,
-          required_upfront_amount: pricing.requiredUpfront,
-          amount_paid: pricing.payNowAmount,
-          notes: form.notes,
-        },
-      });
-      setSuccess({
-        ...res.booking,
-        windowLabel: `${formatSlotSummary(form.start_date, form.start_slot)} → ${formatSlotSummary(
-          form.end_date,
-          form.end_slot
-        )}`,
-      });
-      const updatedAvail = await apiRequest(`/equipment/${details.id}/availability`);
-      setAvailability(updatedAvail);
-      if (onBookingCreated) onBookingCreated(res.booking);
+      const payload = {
+        equipment_id: gear.id || gearId,
+        start_date: startIso,
+        end_date: endIso,
+        quantity: qty,
+        fulfillment_type: form.fulfillment_type,
+        shipping_rate_id:
+          form.fulfillment_type === 'delivery' ? Number(form.shipping_rate_id) || null : null,
+        delivery_address:
+          form.fulfillment_type === 'delivery' ? form.delivery_address.trim() : null,
+        payment_method: form.payment_method,
+        payment_option: isWithinSevenDays ? 'upfront' : form.payment_option,
+        payment_reference: form.payment_reference.trim() || null,
+        notes: form.notes.trim() || null,
+      };
+
+      const res = await apiRequest('/bookings', { method: 'POST', body: payload });
+      setCreatedBooking(res);
+      if (onBookingCreated) onBookingCreated(res);
     } catch (err) {
-      setError(err.message || 'Could not submit reservation');
+      setError(err.message || 'Failed to submit reservation');
     } finally {
       setSubmitting(false);
     }
   }
 
-  if (!gearId) return null;
-
-  const calendarDays = buildMonthDays(calMonth.year, calMonth.month);
-  const monthLabel = new Date(calMonth.year, calMonth.month, 1).toLocaleDateString('en-US', {
-    month: 'long',
-    year: 'numeric',
-  });
-
-  const isUnavailable =
-    Number(details?.available_quantity || 0) <= 0 ||
-    ['Unavailable', 'Maintenance', 'Under Maintenance', 'Inactive'].includes(details?.status) ||
-    Boolean(availability?.unavailable_for_booking);
-
   return (
-    <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#302C2A]/60 p-4">
-      <div className="max-h-[92vh] w-full max-w-4xl overflow-y-auto rounded-2xl border border-[#E8D9CD] bg-[#F7F3EE] p-6 sm:p-8">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#302C2A]/60 p-3 sm:p-6">
+      <div className="relative max-h-[92vh] w-full max-w-4xl overflow-y-auto rounded-2xl border border-[#E8D9CD] bg-[#FBF8F4] p-5 text-[#302C2A] shadow-xl sm:p-7">
         <div className="flex items-start justify-between gap-4 border-b border-[#E8D9CD] pb-4">
-          <div>
-            <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#8B7468]">
-              {details?.brand || 'LENSORA'} · {details?.category || 'Equipment'}
-            </p>
-            <h3 className="font-editorial text-3xl font-semibold text-[#302C2A]">
-              {loading ? 'Loading camera details...' : details?.name}
-            </h3>
+          <div className="flex items-center gap-3.5">
+            {resolveMediaUrl(gear.image_url) && (
+              <img
+                src={resolveMediaUrl(gear.image_url)}
+                alt={gear.name || 'Camera'}
+                className="h-14 w-16 shrink-0 rounded-xl border border-[#E8D9CD] bg-white object-contain p-1.5"
+              />
+            )}
+            <div>
+              <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-[#8B7468]">
+                {gear.brand || 'LENSORA'} · {gear.category || 'Camera'}
+              </p>
+              <h2 className="font-editorial text-2xl font-semibold text-[#302C2A] sm:text-3xl">
+                {gear.name || 'Camera Reservation'}
+              </h2>
+            </div>
           </div>
+
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border border-[#E8D9CD] bg-white px-3 py-1.5 text-xs font-medium text-[#51443C] hover:bg-[#F1E9E0]"
+            aria-label="Close modal"
+            className="rounded-xl border border-[#E8D9CD] bg-white px-3 py-1.5 text-xs font-medium text-[#302C2A] hover:bg-[#F1E9E0]"
           >
             Close
           </button>
         </div>
 
-        {success && (
-          <div className="mt-5 rounded-xl border border-[#51443C]/30 bg-[#F1E9E0] p-4 text-[#302C2A]">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#8B7468]">
-                  Reservation Confirmed · Ref #{success.booking_ref}
-                </p>
-                <h4 className="font-editorial text-2xl font-semibold text-[#302C2A]">
-                  Booked Successfully — {success.equipment_name}
-                </h4>
-                <p className="mt-0.5 text-xs text-[#51443C]">{success.windowLabel}</p>
-              </div>
-              <span className="rounded-full bg-[#302C2A] px-3 py-1 text-[11px] font-semibold uppercase tracking-wider text-white">
-                Reserved
-              </span>
-            </div>
-
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-[#E8D9CD] pt-3 text-xs text-[#51443C]">
-              <div>
-                <span>
-                  Total Due: <strong>₱{Number(success.total_amount_due).toLocaleString()}</strong>
-                </span>
-                <span className="mx-2">·</span>
-                <span>
-                  Recorded Payment: <strong>₱{Number(success.amount_paid || 0).toLocaleString()}</strong>
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
-                {onViewRentals && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      onViewRentals();
-                    }}
-                    className="rounded-lg bg-[#302C2A] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#51443C]"
-                  >
-                    View in My Rentals
-                  </button>
-                )}
+        {loading ? (
+          <div className="py-12 text-center text-sm text-[#8B7468]">
+            Loading camera details &amp; availability...
+          </div>
+        ) : createdBooking ? (
+          <div className="mt-6 rounded-2xl border border-[#E8D9CD] bg-white p-6 text-center">
+            <p className="text-xs font-semibold uppercase tracking-[0.2em] text-[#8B7468]">
+              Reservation Submitted
+            </p>
+            <h3 className="font-editorial mt-1 text-2xl font-semibold text-[#302C2A]">
+              {createdBooking.booking_ref || 'Booking Confirmed'}
+            </h3>
+            <p className="mt-2 text-xs text-[#51443C]">
+              Your camera reservation has been recorded and is awaiting studio confirmation.
+            </p>
+            <div className="mt-5 flex flex-wrap justify-center gap-3">
+              {onViewRentals && (
                 <button
                   type="button"
-                  onClick={() => setSuccess(null)}
-                  className="rounded-lg border border-[#E8D9CD] bg-white px-3 py-1.5 text-xs font-medium text-[#51443C] hover:bg-[#F7F3EE]"
+                  onClick={onViewRentals}
+                  className="rounded-xl bg-[#302C2A] px-4 py-2 text-xs font-semibold text-white hover:bg-[#51443C]"
                 >
-                  Book Another Slot
+                  View My Rentals
                 </button>
-              </div>
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-xl border border-[#E8D9CD] bg-[#FBF8F4] px-4 py-2 text-xs font-medium text-[#302C2A]"
+              >
+                Done
+              </button>
             </div>
           </div>
-        )}
-
-        {!loading && details && (
-          <div className="mt-6 grid gap-8 lg:grid-cols-12">
-            <div className="space-y-6 lg:col-span-7">
-              <div className="grid gap-4 sm:grid-cols-2">
-                <img
-                  src={
-                    resolveMediaUrl(details.image_url) ||
-                    'https://images.unsplash.com/photo-1516035069371-29a1b244cc32?auto=format&fit=crop&w=900&q=80'
-                  }
-                  alt={details.name}
-                  className="h-48 w-full rounded-xl border border-[#E8D9CD] object-cover"
-                />
-                <div className="space-y-1.5 rounded-xl border border-[#E8D9CD] bg-white p-4 text-xs text-[#51443C]">
-                  <p className="text-base font-semibold text-[#302C2A]">
-                    ₱{Number(details.daily_rate).toLocaleString()} / day
-                  </p>
-                  <p className="text-[#8B7468]">
-                    Refundable Deposit: ₱{Number(details.security_deposit).toLocaleString()} / unit
-                  </p>
-                  <p className="pt-1">{details.description}</p>
-                  <p className="pt-1"><strong>Sensor:</strong> {details.sensor_info || 'N/A'}</p>
-                  <p><strong>Mount:</strong> {details.lens_compatibility || 'N/A'}</p>
-                  <p><strong>Included:</strong> {details.included_accessories || 'Standard kit'}</p>
-                </div>
-              </div>
-
-              <div className="rounded-xl border border-[#E8D9CD] bg-white p-4">
-                <div className="flex items-center justify-between">
+        ) : (
+          <div className="mt-6 grid gap-6 lg:grid-cols-12">
+            {/* Left Column: Calendar + Shot on This Camera */}
+            <div className="space-y-6 lg:col-span-6">
+              <div className="rounded-2xl border border-[#E8D9CD] bg-white p-4">
+                <div className="flex items-center justify-between gap-2">
                   <div>
-                    <h4 className="font-editorial text-xl font-semibold text-[#302C2A]">
-                      Availability Calendar
-                    </h4>
+                    <h3 className="text-sm font-semibold text-[#302C2A]">Availability Calendar</h3>
                     <p className="text-[11px] text-[#8B7468]">
                       Shaded dates overlap existing reservations (includes 2-hr turnover buffer).
                     </p>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() =>
-                        setCalMonth((prev) => {
-                          const n = new Date(prev.year, prev.month - 1, 1);
-                          return { year: n.getFullYear(), month: n.getMonth() };
-                        })
-                      }
-                      className="rounded border border-[#E8D9CD] px-2 py-1 text-xs text-[#51443C]"
+                      onClick={() => setCalendarBase(new Date(year, monthIndex - 1, 1))}
+                      className="rounded-lg border border-[#E8D9CD] px-2.5 py-1 text-xs hover:bg-[#F7F3EE]"
                     >
                       Prev
                     </button>
-                    <span className="text-xs font-semibold">{monthLabel}</span>
+                    <span className="px-2 text-xs font-medium">{monthLabel}</span>
                     <button
                       type="button"
-                      onClick={() =>
-                        setCalMonth((prev) => {
-                          const n = new Date(prev.year, prev.month + 1, 1);
-                          return { year: n.getFullYear(), month: n.getMonth() };
-                        })
-                      }
-                      className="rounded border border-[#E8D9CD] px-2 py-1 text-xs text-[#51443C]"
+                      onClick={() => setCalendarBase(new Date(year, monthIndex + 1, 1))}
+                      className="rounded-lg border border-[#E8D9CD] px-2.5 py-1 text-xs hover:bg-[#F7F3EE]"
                     >
                       Next
                     </button>
                   </div>
                 </div>
 
-                <div className="mt-3 grid grid-cols-7 gap-1 text-center text-xs">
+                <div className="mt-3 grid grid-cols-7 gap-1 text-center text-[11px] font-medium text-[#8B7468]">
                   {['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((d) => (
-                    <div key={d} className="py-1 font-semibold text-[#8B7468]">
+                    <div key={d} className="py-1">
                       {d}
                     </div>
                   ))}
-                  {calendarDays.map((dayDate, idx) => {
-                    if (!dayDate) return <div key={`empty-${idx}`} className="py-1.5" />;
-                    const blocked = isDateBlocked(
-                      dayDate,
-                      availability?.booked_ranges,
-                      availability?.unavailable_for_booking
-                    );
+                </div>
+
+                <div className="mt-1 grid grid-cols-7 gap-1 text-center text-xs">
+                  {monthDays.map((dayObj, idx) => {
+                    if (!dayObj) return <div key={`empty-${idx}`} className="h-8" />;
+                    const isoDate = toDateInputValue(dayObj);
+                    const blocked = isDateBlocked(dayObj, bookedRanges, unavailableForBooking);
+                    const isStart = form.start_date === isoDate;
+                    const isEnd = form.end_date === isoDate;
+
                     return (
-                      <div
-                        key={dayDate.toISOString()}
-                        className={`rounded py-1.5 text-xs ${
+                      <button
+                        key={isoDate}
+                        type="button"
+                        disabled={blocked}
+                        onClick={() => {
+                          if (!form.start_date || isoDate < form.start_date) {
+                            setForm((prev) => ({ ...prev, start_date: isoDate }));
+                          } else {
+                            setForm((prev) => ({ ...prev, end_date: isoDate }));
+                          }
+                        }}
+                        className={`h-8 rounded-lg text-xs transition ${
                           blocked
-                            ? 'bg-[#E8D9CD] text-[#8B7468] line-through'
-                            : 'bg-[#F7F3EE] text-[#302C2A]'
+                            ? 'cursor-not-allowed bg-[#F3EAE0] text-[#B8A69B] line-through'
+                            : isStart || isEnd
+                            ? 'bg-[#302C2A] font-semibold text-white'
+                            : 'hover:bg-[#F7F3EE] text-[#302C2A]'
                         }`}
                       >
-                        {dayDate.getDate()}
-                      </div>
+                        {dayObj.getDate()}
+                      </button>
                     );
                   })}
                 </div>
               </div>
 
-              <div>
-                <h4 className="font-editorial text-xl font-semibold text-[#302C2A]">
-                  Shot on This Camera
-                </h4>
-                {details.sample_shots?.length > 0 ? (
-                  <div className="mt-2 grid gap-3 sm:grid-cols-2">
-                    {details.sample_shots.map((shot) => (
-                      <div
-                        key={shot.id}
-                        className="overflow-hidden rounded-xl border border-[#E8D9CD] bg-white"
-                      >
-                        <img
-                          src={resolveMediaUrl(shot.image_url)}
-                          alt={shot.caption || shot.photo_type}
-                          className="h-32 w-full object-cover"
-                        />
-                        <div className="p-2.5">
-                          <span className="text-[10px] font-semibold uppercase tracking-wider text-[#8B7468]">
-                            {shot.photo_type}
-                          </span>
-                          <p className="text-xs text-[#51443C]">{shot.caption}</p>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
+              {/* Shot on This Camera (Up to 6 Sample Shots · 3:4 Portrait & 4:3 Landscape) */}
+              <div className="rounded-2xl border border-[#E8D9CD] bg-white p-4">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-semibold text-[#302C2A]">Shot on This Camera</h3>
+                  {sampleShots.length > 0 && (
+                    <span className="text-[11px] text-[#8B7468]">
+                      {sampleShots.length} of 6 sample shots
+                    </span>
+                  )}
+                </div>
+
+                {sampleShots.length === 0 ? (
+                  <p className="mt-1.5 text-xs text-[#8B7468]">No sample shots uploaded yet.</p>
                 ) : (
-                  <p className="mt-1 text-xs text-[#8B7468]">No sample shots uploaded yet.</p>
+                  <div className="mt-3 grid grid-cols-3 items-start gap-2">
+                    {sampleShots.map((shot) => {
+                      const imgSrc = resolveMediaUrl(shot.image_url || shot.url);
+                      return (
+                        <button
+                          key={shot.id || imgSrc}
+                          type="button"
+                          onClick={() => setActiveShot({ ...shot, resolvedUrl: imgSrc })}
+                          className={`group relative w-full overflow-hidden rounded-xl border border-[#E8D9CD] bg-[#FBF8F4] ${getShotAspectClass(
+                            shot
+                          )}`}
+                        >
+                          <img
+                            src={imgSrc}
+                            alt={shot.caption || shot.photo_type || 'Sample shot'}
+                            className="h-full w-full object-cover transition group-hover:scale-105"
+                          />
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {activeShot && (
+                  <div className="mt-3 rounded-xl border border-[#E8D9CD] bg-[#FBF8F4] p-2.5">
+                    <div className="flex items-center justify-between text-[11px] text-[#8B7468]">
+                      <span>{activeShot.caption || activeShot.photo_type || 'Sample Shot'}</span>
+                      <button
+                        type="button"
+                        onClick={() => setActiveShot(null)}
+                        className="font-medium text-[#302C2A] hover:underline"
+                      >
+                        Hide
+                      </button>
+                    </div>
+                    <img
+                      src={activeShot.resolvedUrl}
+                      alt={activeShot.caption || 'Sample shot preview'}
+                      className="mt-2 max-h-60 w-full rounded-lg object-contain bg-white"
+                    />
+                  </div>
                 )}
               </div>
             </div>
 
-            <div className="lg:col-span-5">
-              <form
-                onSubmit={handleSubmit}
-                className="space-y-4 rounded-xl border border-[#E8D9CD] bg-white p-5"
-              >
-                <h4 className="font-editorial text-2xl font-semibold text-[#302C2A]">
-                  Reserve This Gear
-                </h4>
-
-                {!currentUser && (
-                  <div className="rounded-lg bg-[#F1E9E0] p-3 text-xs text-[#51443C]">
-                    Guest browsing is active. Clicking <strong>Submit Reservation</strong> will prompt you to sign in or register.
-                  </div>
-                )}
-
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div>
-                    <label className="block text-xs font-medium text-[#51443C]">Start Date</label>
-                    <input
-                      type="date"
-                      required
-                      value={form.start_date}
-                      onChange={(e) => setForm({ ...form, start_date: e.target.value })}
-                      className="mt-1 w-full rounded-lg border border-[#E8D9CD] px-3 py-2 text-xs"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-[#51443C]">Start Time Slot</label>
-                    <select
-                      value={form.start_slot}
-                      onChange={(e) => setForm({ ...form, start_slot: e.target.value })}
-                      className="mt-1 w-full rounded-lg border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
-                    >
-                      {FIXED_TIME_SLOTS.map((slot) => (
-                        <option key={slot.value} value={slot.value}>
-                          {slot.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div>
-                    <label className="block text-xs font-medium text-[#51443C]">End Date</label>
-                    <input
-                      type="date"
-                      required
-                      value={form.end_date}
-                      onChange={(e) => setForm({ ...form, end_date: e.target.value })}
-                      className="mt-1 w-full rounded-lg border border-[#E8D9CD] px-3 py-2 text-xs"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-[#51443C]">End Time Slot</label>
-                    <select
-                      value={form.end_slot}
-                      onChange={(e) => setForm({ ...form, end_slot: e.target.value })}
-                      className="mt-1 w-full rounded-lg border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
-                    >
-                      {FIXED_TIME_SLOTS.map((slot) => (
-                        <option key={slot.value} value={slot.value}>
-                          {slot.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                {overlappingDates && (
-                  <p className="rounded-lg bg-[#D7B8AE]/40 px-3 py-2 text-xs text-[#302C2A]">
-                    Selected time slot falls within a reservation or 2-hour turnover window—availability will be verified on submission.
-                  </p>
-                )}
-
+            {/* Right Column: Reservation Form & Summary */}
+            <form onSubmit={handleSubmit} className="space-y-4 lg:col-span-6">
+              <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-[#51443C]">
-                    Quantity (Max {Math.max(1, details.available_quantity || 1)} available)
-                  </label>
+                  <label className="block text-xs font-medium text-[#51443C]">Pickup Date</label>
                   <input
-                    type="number"
-                    min={1}
-                    max={Math.max(1, details.available_quantity || 1)}
-                    value={form.quantity}
-                    onChange={(e) => setForm({ ...form, quantity: Number(e.target.value) })}
-                    className="mt-1 w-full rounded-lg border border-[#E8D9CD] px-3 py-2 text-xs"
+                    type="date"
+                    value={form.start_date}
+                    onChange={(e) => setForm({ ...form, start_date: e.target.value })}
+                    required
+                    className="mt-1 w-full rounded-xl border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
                   />
                 </div>
-
                 <div>
-                  <label className="block text-xs font-medium text-[#51443C]">Fulfillment Method</label>
-                  <div className="mt-1.5 grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setForm({ ...form, fulfillment_type: 'pickup' })}
-                      className={`rounded-lg border px-3 py-2 text-xs font-medium ${
-                        form.fulfillment_type === 'pickup'
-                          ? 'border-[#302C2A] bg-[#302C2A] text-white'
-                          : 'border-[#E8D9CD] bg-[#F7F3EE] text-[#51443C]'
-                      }`}
-                    >
-                      Store Pickup (₱0)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setForm({ ...form, fulfillment_type: 'delivery' })}
-                      className={`rounded-lg border px-3 py-2 text-xs font-medium ${
-                        form.fulfillment_type === 'delivery'
-                          ? 'border-[#302C2A] bg-[#302C2A] text-white'
-                          : 'border-[#E8D9CD] bg-[#F7F3EE] text-[#51443C]'
-                      }`}
-                    >
-                      Home Delivery
-                    </button>
-                  </div>
+                  <label className="block text-xs font-medium text-[#51443C]">Pickup Slot</label>
+                  <select
+                    value={form.start_slot}
+                    onChange={(e) => setForm({ ...form, start_slot: e.target.value })}
+                    className="mt-1 w-full rounded-xl border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
+                  >
+                    {FIXED_TIME_SLOTS.map((slot) => (
+                      <option key={slot.value} value={slot.value}>
+                        {slot.label}
+                      </option>
+                    ))}
+                  </select>
                 </div>
 
-                {form.fulfillment_type === 'delivery' && (
-                  <div className="space-y-3 rounded-lg bg-[#F7F3EE] p-3">
+                <div>
+                  <label className="block text-xs font-medium text-[#51443C]">Return Date</label>
+                  <input
+                    type="date"
+                    value={form.end_date}
+                    onChange={(e) => setForm({ ...form, end_date: e.target.value })}
+                    required
+                    className="mt-1 w-full rounded-xl border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#51443C]">Return Slot</label>
+                  <select
+                    value={form.end_slot}
+                    onChange={(e) => setForm({ ...form, end_slot: e.target.value })}
+                    className="mt-1 w-full rounded-xl border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
+                  >
+                    {FIXED_TIME_SLOTS.map((slot) => (
+                      <option key={slot.value} value={slot.value}>
+                        {slot.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {form.start_date && form.end_date && (
+                <p className="text-[11px] text-[#8B7468]">
+                  {formatSlotSummary(form.start_date, form.start_slot)} →{' '}
+                  {formatSlotSummary(form.end_date, form.end_slot)}
+                </p>
+              )}
+
+              <div>
+                <label className="block text-xs font-medium text-[#51443C]">Quantity</label>
+                <input
+                  type="number"
+                  min="1"
+                  max={Math.max(1, Number(gear.available_quantity || 1))}
+                  value={form.quantity}
+                  onChange={(e) => setForm({ ...form, quantity: e.target.value })}
+                  className="mt-1 w-full rounded-xl border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#51443C]">Fulfillment Method</label>
+                <div className="mt-1.5 grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setForm({ ...form, fulfillment_type: 'pickup' })}
+                    className={`rounded-xl border px-3 py-2 text-xs font-semibold ${
+                      form.fulfillment_type === 'pickup'
+                        ? 'border-[#302C2A] bg-[#302C2A] text-white'
+                        : 'border-[#E8D9CD] bg-white text-[#302C2A]'
+                    }`}
+                  >
+                    Store Pickup (₱0)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setForm({ ...form, fulfillment_type: 'delivery' })}
+                    className={`rounded-xl border px-3 py-2 text-xs font-semibold ${
+                      form.fulfillment_type === 'delivery'
+                        ? 'border-[#302C2A] bg-[#302C2A] text-white'
+                        : 'border-[#E8D9CD] bg-white text-[#302C2A]'
+                    }`}
+                  >
+                    Home Delivery
+                  </button>
+                </div>
+              </div>
+
+              {form.fulfillment_type === 'delivery' && (
+                <div className="space-y-3 rounded-xl border border-[#E8D9CD] bg-white p-3.5">
+                  {deliveryOptions.length > 0 && (
                     <div>
-                      <label className="block text-xs font-medium text-[#51443C]">Delivery Area</label>
+                      <label className="block text-xs font-medium text-[#51443C]">
+                        Delivery Zone
+                      </label>
                       <select
                         value={form.shipping_rate_id}
                         onChange={(e) => setForm({ ...form, shipping_rate_id: e.target.value })}
-                        className="mt-1 w-full rounded-lg border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
+                        className="mt-1 w-full rounded-xl border border-[#E8D9CD] bg-[#FBF8F4] px-3 py-2 text-xs"
                       >
-                        {deliveryOptions.map((rate) => (
-                          <option key={rate.id} value={rate.id}>
-                            {rate.area_name} — ₱{Number(rate.fee_amount).toLocaleString()} ({rate.estimated_days})
+                        {deliveryOptions.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.zone_name || opt.label} — ₱
+                            {Number(opt.fee_amount || 0).toLocaleString()}
                           </option>
                         ))}
                       </select>
                     </div>
-                    <div>
-                      <label className="block text-xs font-medium text-[#51443C]">Delivery Address</label>
-                      <textarea
-                        rows={2}
-                        required
-                        value={form.delivery_address}
-                        onChange={(e) => setForm({ ...form, delivery_address: e.target.value })}
-                        placeholder="Street, building/unit, city..."
-                        className="mt-1 w-full rounded-lg border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
-                      />
-                    </div>
-                  </div>
-                )}
-
-                <div className="space-y-2.5 rounded-lg border border-[#E8D9CD] bg-[#F7F3EE] p-3">
-                  <label className="block text-xs font-semibold text-[#302C2A]">
-                    Payment Method &amp; Slot Security
-                  </label>
-                  <select
-                    value={form.payment_method}
-                    onChange={(e) => setForm({ ...form, payment_method: e.target.value })}
-                    className="w-full rounded-lg border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
-                  >
-                    <option value="gcash">GCash</option>
-                    <option value="maya">Maya</option>
-                    <option value="bank_transfer">Bank Transfer</option>
-                    <option value="cash">Cash on Pickup / Delivery</option>
-                  </select>
-                  <p className="text-[11px] text-[#8B7468]">
-                    {PAYMENT_INSTRUCTIONS[form.payment_method]}
-                  </p>
-
-                  <select
-                    value={form.payment_plan}
-                    onChange={(e) => setForm({ ...form, payment_plan: e.target.value })}
-                    className="w-full rounded-lg border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
-                  >
-                    <option value="upfront">
-                      Secure Slot Upfront (₱{pricing.requiredUpfront.toLocaleString()} — min ₱1,000 or 50%)
-                    </option>
-                    <option value="full">
-                      Pay Full Amount Now (₱{pricing.total.toLocaleString()})
-                    </option>
-                    <option value="later" disabled={isWithinSevenDays}>
-                      {isWithinSevenDays
-                        ? 'Pay Later Unavailable (Within 7 Days of Start)'
-                        : 'Pay at Studio / Courier (₱0 recorded now)'}
-                    </option>
-                  </select>
-
-                  <p className="text-[11px] text-[#8B7468]">
-                    {isWithinSevenDays
-                      ? 'Bookings within 7 days of rental start require an upfront slot deposit and cannot be cancelled self-serve.'
-                      : 'Cancellations are locked within 7 days of the rental start date to protect slot availability.'}
-                  </p>
-
-                  <input
-                    type="text"
-                    value={form.payment_reference}
-                    onChange={(e) => setForm({ ...form, payment_reference: e.target.value })}
-                    placeholder="Payment Ref / GCash or Bank ID (optional)"
-                    className="w-full rounded-lg border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-[#51443C]">Shoot Notes (Optional)</label>
-                  <input
-                    type="text"
-                    value={form.notes}
-                    onChange={(e) => setForm({ ...form, notes: e.target.value })}
-                    placeholder="e.g. Studio shoot, extra battery request"
-                    className="mt-1 w-full rounded-lg border border-[#E8D9CD] px-3 py-2 text-xs"
-                  />
-                </div>
-
-                <div className="space-y-1.5 border-t border-[#F1E9E0] pt-3 text-xs">
-                  <div className="flex justify-between text-[#51443C]">
-                    <span>Rental ({pricing.days} day{pricing.days === 1 ? '' : 's'} × {form.quantity})</span>
-                    <span>₱{pricing.subtotal.toLocaleString()}</span>
-                  </div>
-                  <div className="flex justify-between text-[#51443C]">
-                    <span>Shipping Fee</span>
-                    <span>₱{pricing.shipping.toLocaleString()}</span>
-                  </div>
-                  <div className="flex justify-between text-[#8B7468]">
-                    <span>Refundable Security Deposit</span>
-                    <span>₱{pricing.deposit.toLocaleString()}</span>
-                  </div>
-                  <div className="flex justify-between text-[#51443C]">
-                    <span>Required Upfront (min ₱1,000 or 50%)</span>
-                    <span>₱{pricing.requiredUpfront.toLocaleString()}</span>
-                  </div>
-                  <div className="flex justify-between border-t border-[#F1E9E0] pt-2 text-sm font-semibold text-[#302C2A]">
-                    <span>Estimated Total</span>
-                    <span>₱{pricing.total.toLocaleString()}</span>
+                  )}
+                  <div>
+                    <label className="block text-xs font-medium text-[#51443C]">
+                      Delivery Address
+                    </label>
+                    <input
+                      type="text"
+                      value={form.delivery_address}
+                      onChange={(e) => setForm({ ...form, delivery_address: e.target.value })}
+                      placeholder="Street, subdivision/barangay, city"
+                      required={form.fulfillment_type === 'delivery'}
+                      className="mt-1 w-full rounded-xl border border-[#E8D9CD] bg-[#FBF8F4] px-3 py-2 text-xs"
+                    />
                   </div>
                 </div>
+              )}
 
-                {error && (
-                  <div className="rounded-lg bg-[#D7B8AE]/50 p-3 text-xs font-medium text-[#302C2A]">
-                    {error}
-                  </div>
-                )}
-
-                <button
-                  type="submit"
-                  disabled={submitting || isUnavailable}
-                  className="w-full rounded-xl bg-[#302C2A] py-3 text-xs font-semibold uppercase tracking-wider text-white transition hover:bg-[#51443C] disabled:opacity-50"
+              <div>
+                <label className="block text-xs font-medium text-[#51443C]">
+                  Payment Method &amp; Slot Security
+                </label>
+                <select
+                  value={form.payment_method}
+                  onChange={(e) => setForm({ ...form, payment_method: e.target.value })}
+                  className="mt-1 w-full rounded-xl border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
                 >
-                  {submitting
-                    ? 'Submitting Reservation...'
-                    : isUnavailable
-                    ? 'Currently Unavailable'
-                    : 'Submit Reservation'}
-                </button>
-              </form>
-            </div>
+                  <option value="gcash">GCash</option>
+                  <option value="maya">Maya</option>
+                  <option value="bank_transfer">Bank Transfer</option>
+                  <option value="cash">Cash</option>
+                </select>
+                <p className="mt-1 text-[11px] text-[#8B7468]">
+                  {PAYMENT_INSTRUCTIONS[form.payment_method]}
+                </p>
+
+                {!isWithinSevenDays && (
+                  <select
+                    value={form.payment_option}
+                    onChange={(e) => setForm({ ...form, payment_option: e.target.value })}
+                    className="mt-2 w-full rounded-xl border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
+                  >
+                    <option value="full">
+                      Full Payment (₱{estimatedTotal.toLocaleString()})
+                    </option>
+                    <option value="upfront">
+                      Secure Slot Upfront (₱{minUpfront.toLocaleString()} – min ₱1,000 or 50%)
+                    </option>
+                  </select>
+                )}
+
+                <input
+                  type="text"
+                  value={form.payment_reference}
+                  onChange={(e) => setForm({ ...form, payment_reference: e.target.value })}
+                  placeholder="Payment Ref / GCash or Bank ID (optional)"
+                  className="mt-2 w-full rounded-xl border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#51443C]">
+                  Shoot Notes (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={form.notes}
+                  onChange={(e) => setForm({ ...form, notes: e.target.value })}
+                  placeholder="e.g. Studio shoot, extra battery request"
+                  className="mt-1 w-full rounded-xl border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
+                />
+              </div>
+
+              <div className="space-y-1.5 rounded-xl border border-[#E8D9CD] bg-white p-3.5 text-xs">
+                <div className="flex justify-between text-[#51443C]">
+                  <span>
+                    Rental ({rentalDays} {rentalDays === 1 ? 'day' : 'days'} × {qty})
+                  </span>
+                  <span>₱{rentalSubtotal.toLocaleString()}</span>
+                </div>
+                <div className="flex justify-between text-[#51443C]">
+                  <span>Shipping Fee</span>
+                  <span>₱{shippingFee.toLocaleString()}</span>
+                </div>
+                <div className="flex justify-between text-[#51443C]">
+                  <span>Refundable Security Deposit</span>
+                  <span>₱{depositTotal.toLocaleString()}</span>
+                </div>
+                <div className="flex justify-between text-[#51443C]">
+                  <span>Required Upfront</span>
+                  <span>₱{upfrontDue.toLocaleString()}</span>
+                </div>
+                <div className="flex justify-between border-t border-[#E8D9CD] pt-1.5 font-semibold text-[#302C2A]">
+                  <span>Estimated Total</span>
+                  <span>₱{estimatedTotal.toLocaleString()}</span>
+                </div>
+              </div>
+
+              {error && (
+                <p className="rounded-xl bg-[#D7B8AE]/60 px-3 py-2 text-xs font-medium text-[#302C2A]">
+                  {error}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                disabled={submitting || unavailableForBooking}
+                className="w-full rounded-xl bg-[#302C2A] py-2.5 text-xs font-semibold uppercase tracking-wider text-white transition hover:bg-[#51443C] disabled:opacity-50"
+              >
+                {submitting ? 'Submitting...' : 'Submit Reservation'}
+              </button>
+            </form>
           </div>
         )}
       </div>
