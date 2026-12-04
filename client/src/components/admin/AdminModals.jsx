@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { resolveMediaUrl } from '../../services/api';
 
 function formatDateTime(val) {
@@ -19,6 +20,15 @@ export function EquipmentDetailModal({
   data,
   onClose,
 }) {
+  useEffect(() => {
+    if (!isOpen) return;
+    function handleKeyDown(e) {
+      if (e.key === 'Escape') onClose?.();
+    }
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen || !data?.equipment) return null;
 
   const eq = data.equipment;
@@ -29,14 +39,25 @@ export function EquipmentDetailModal({
   );
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#302C2A]/60 p-4">
-      <div className="max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-2xl border border-[#E8D9CD] bg-[#FBF8F4] p-6 text-[#302C2A]">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="equipment-detail-modal-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose?.();
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#302C2A]/60 p-4"
+    >
+      <div className="max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-2xl border border-[#E8D9CD] bg-[#FBF8F4] p-6 text-[#302C2A] shadow-xl">
         <div className="flex items-start justify-between gap-4 border-b border-[#E8D9CD] pb-4">
           <div>
             <p className="text-[11px] font-semibold uppercase tracking-wider text-[#8B7468]">
               {eq.item_code || `GEAR-${eq.id}`} · {eq.category}
             </p>
-            <h3 className="font-editorial text-2xl font-semibold">
+            <h3
+              id="equipment-detail-modal-title"
+              className="font-editorial text-2xl font-semibold"
+            >
               {eq.brand ? `${eq.brand} ` : ''}
               {eq.name}
             </h3>
@@ -44,14 +65,16 @@ export function EquipmentDetailModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg border border-[#E8D9CD] bg-white px-3 py-1.5 text-xs font-medium"
+            className="rounded-lg border border-[#E8D9CD] bg-white px-3 py-1.5 text-xs font-medium text-[#302C2A] transition hover:bg-[#F1E9E0] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#302C2A]"
           >
             Close
           </button>
         </div>
 
         {loading ? (
-          <p className="py-8 text-center text-xs text-[#8B7468]">Loading equipment details...</p>
+          <p className="py-8 text-center text-xs text-[#8B7468]">
+            Loading equipment details...
+          </p>
         ) : (
           <div className="mt-5 space-y-6 text-xs">
             <div className="grid gap-4 rounded-xl border border-[#E8D9CD] bg-white p-4 sm:grid-cols-2">
@@ -185,12 +208,31 @@ export function EquipmentDetailModal({
 }
 
 export function ConfirmDeleteModal({ target, onCancel, onConfirm }) {
+  useEffect(() => {
+    if (!target) return;
+    function handleKeyDown(e) {
+      if (e.key === 'Escape') onCancel?.();
+    }
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [target, onCancel]);
+
   if (!target) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#302C2A]/60 p-4">
-      <div className="w-full max-w-md rounded-2xl border border-[#E8D9CD] bg-white p-6 text-[#302C2A]">
-        <h3 className="font-editorial text-2xl font-semibold">Delete Equipment?</h3>
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="confirm-delete-modal-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onCancel?.();
+      }}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#302C2A]/60 p-4"
+    >
+      <div className="w-full max-w-md rounded-2xl border border-[#E8D9CD] bg-white p-6 text-[#302C2A] shadow-xl">
+        <h3 id="confirm-delete-modal-title" className="font-editorial text-2xl font-semibold">
+          Delete Equipment?
+        </h3>
         <p className="mt-2 text-xs text-[#51443C]">
           Are you sure you want to permanently remove <strong>{target.name}</strong> (
           {target.item_code || `#${target.id}`}) from the inventory?
@@ -199,14 +241,14 @@ export function ConfirmDeleteModal({ target, onCancel, onConfirm }) {
           <button
             type="button"
             onClick={onCancel}
-            className="rounded-lg border border-[#E8D9CD] px-4 py-2 font-medium"
+            className="rounded-lg border border-[#E8D9CD] px-4 py-2 font-medium text-[#302C2A] transition hover:bg-[#FBF8F4] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#302C2A]"
           >
             Cancel
           </button>
           <button
             type="button"
             onClick={onConfirm}
-            className="rounded-lg bg-[#302C2A] px-4 py-2 font-semibold text-white hover:bg-[#51443C]"
+            className="rounded-lg bg-[#302C2A] px-4 py-2 font-semibold text-white transition hover:bg-[#51443C] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#302C2A]"
           >
             Confirm Delete
           </button>

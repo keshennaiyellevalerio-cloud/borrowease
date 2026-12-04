@@ -28,6 +28,34 @@ const ALLOWED_EQUIPMENT_STATUSES = new Set([
   'Unavailable',
 ]);
 
+const ALLOWED_BOOKING_STATUSES = new Set([
+  'pending',
+  'approved',
+  'preparing',
+  'rejected',
+  'ready_for_pickup',
+  'out_for_delivery',
+  'active',
+  'completed',
+  'cancelled',
+  'overdue',
+]);
+
+const ALLOWED_DELIVERY_STATUSES = new Set([
+  'pending',
+  'preparing',
+  'dispatched',
+  'in_transit',
+  'delivered',
+  'returned_to_store',
+]);
+
+const DELIVERY_STATUS_ALIASES = {
+  ready_for_pickup: 'preparing',
+  out_for_delivery: 'dispatched',
+  picked_up: 'delivered',
+};
+
 function normalizeEquipmentStatus(rawStatus, fallback = 'Available') {
   if (!rawStatus) return fallback;
   const val = String(rawStatus).trim();
@@ -107,9 +135,7 @@ async function replaceEquipmentSampleShots(equipmentId, shots) {
 
     const cleanType = String(shot?.photo_type || '').trim();
     const safePhotoType =
-      !cleanType || cleanType.toLowerCase() === 'sample shot'
-        ? 'Portrait'
-        : cleanType;
+      !cleanType || cleanType.toLowerCase() === 'sample shot' ? 'Portrait' : cleanType;
 
     await pool.query(
       'INSERT INTO sample_shots (equipment_id, photo_type, caption, image_url) VALUES (?, ?, ?, ?)',
@@ -646,18 +672,35 @@ router.patch('/bookings/:id/status', async (req, res) => {
       );
     }
 
+    const nextBookingStatus =
+      status && ALLOWED_BOOKING_STATUSES.has(status) ? status : booking.status;
+
+    let nextDeliveryStatus = null;
+    if (delivery_status) {
+      const mappedDelivery = DELIVERY_STATUS_ALIASES[delivery_status] || delivery_status;
+      if (ALLOWED_DELIVERY_STATUSES.has(mappedDelivery)) {
+        nextDeliveryStatus = mappedDelivery;
+      }
+    }
+
     await connection.query(
       'UPDATE bookings SET status = ?, delivery_status = COALESCE(?, delivery_status) WHERE id = ?',
-      [status, delivery_status || null, bookingId]
+      [nextBookingStatus, nextDeliveryStatus, bookingId]
     );
 
     await connection.commit();
-    await logActivity(req.user.id, 'Updated Booking Status', `Booking ${booking.booking_ref} marked as ${status}`);
-    res.json({ message: `Booking updated to ${status}` });
+    await logActivity(
+      req.user.id,
+      'Updated Booking Status',
+      `Booking ${booking.booking_ref} marked as ${nextBookingStatus}${
+        nextDeliveryStatus ? ` (${nextDeliveryStatus})` : ''
+      }`
+    );
+    res.json({ message: `Booking updated to ${nextBookingStatus}` });
   } catch (err) {
     await connection.rollback();
     console.error('Update booking status error:', err);
-    res.status(500).json({ error: 'Failed to update booking status' });
+    res.status(500).json({ error: err.sqlMessage || 'Failed to update booking status' });
   } finally {
     connection.release();
   }
@@ -771,6 +814,40 @@ router.post('/bookings/:id/payment', async (req, res) => {
   } catch (err) {
     console.error('Record payment error:', err);
     res.status(500).json({ error: 'Failed to record payment' });
+  }
+});
+
+// POST /api/admin/bookings/:id/refund
+router.post('/bookings/:id/refund', async (req, res) => {
+  try {
+    const bookingId = Number(req.params.id);
+    const { refund_amount, refund_status = 'refunded' } = req.body;
+
+    const [[depositRow]] = await pool.query(
+      'SELECT deposit_amount FROM security_deposits WHERE booking_id = ?',
+      [bookingId]
+    );
+    const finalRefundAmount =
+      refund_amount !== undefined && refund_amount !== null
+        ? Number(refund_amount || 0)
+        : Number(depositRow?.deposit_amount || 0);
+
+    await pool.query(
+      `UPDATE security_deposits
+       SET refund_amount = ?, refund_status = ?, refunded_at = NOW()
+       WHERE booking_id = ?`,
+      [finalRefundAmount, refund_status, bookingId]
+    );
+
+    await logActivity(
+      req.user.id,
+      'Refunded Security Deposit',
+      `Refunded ₱${finalRefundAmount.toLocaleString()} deposit for booking #${bookingId}`
+    );
+    res.json({ message: 'Security deposit refund recorded' });
+  } catch (err) {
+    console.error('Refund deposit error:', err);
+    res.status(500).json({ error: 'Failed to refund security deposit' });
   }
 });
 

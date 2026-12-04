@@ -6,6 +6,7 @@ const CAMERA_CATEGORIES_SET = new Set([
   'DSLR Cameras',
   'Film Cameras',
   'Action Cameras',
+  'Action & Pocket Cams',
 ]);
 
 function formatShortDate(val) {
@@ -206,7 +207,6 @@ export default function AdminOverview({
 
   return (
     <div className="space-y-6">
-      {/* Welcome Banner */}
       <div className="rounded-2xl border border-[#E8D9CD] bg-gradient-to-r from-[#FBF8F4] via-[#F3EAE0] to-[#E8D9CD]/80 p-6 sm:p-8">
         <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-[#8B7468]">
           LENSORA Studio Operations
@@ -219,7 +219,6 @@ export default function AdminOverview({
         </p>
       </div>
 
-      {/* 4 KPI Cards */}
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <button
           type="button"
@@ -324,7 +323,6 @@ export default function AdminOverview({
         </button>
       </div>
 
-      {/* Middle Row: Category Breakdown, Booking Status Donut, Low Stock Alert */}
       <div className="grid gap-6 lg:grid-cols-12">
         <div className="rounded-2xl border border-[#E8D9CD] bg-[#FBF8F4] p-5 lg:col-span-5">
           <div className="flex items-center justify-between">
@@ -479,7 +477,6 @@ export default function AdminOverview({
         </div>
       </div>
 
-      {/* Bottom Row: Minimal Recent Bookings & Popular Cameras */}
       <div className="grid gap-6 lg:grid-cols-12">
         <div className="rounded-2xl border border-[#E8D9CD] bg-[#FBF8F4] p-5 lg:col-span-6">
           <div className="flex items-center justify-between">
