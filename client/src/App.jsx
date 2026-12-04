@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 
 import {
   apiRequest,
@@ -12,6 +12,7 @@ import GearModal from './components/GearModal';
 import CustomerPortal from './components/CustomerPortal';
 import AuthModal from './components/AuthModal';
 import AdminDashboard from './components/AdminDashboard';
+import StudioFooter from './components/StudioFooter';
 
 export default function App() {
   const [token, setToken] = useState(() => getStoredToken());
@@ -31,6 +32,10 @@ export default function App() {
   const [availableOnly, setAvailableOnly] = useState(false);
   const [catalogVersion, setCatalogVersion] = useState(0);
 
+  // Wishlist state synced with /api/customer/wishlist
+  const [wishlistItems, setWishlistItems] = useState([]);
+  const [togglingWishlistId, setTogglingWishlistId] = useState(null);
+
   // Selected gear modal & shipping rates
   const [selectedGearId, setSelectedGearId] = useState(null);
   const [shippingRates, setShippingRates] = useState([]);
@@ -41,6 +46,23 @@ export default function App() {
       .then((rates) => setShippingRates(rates))
       .catch(() => {});
   }, []);
+
+  const loadWishlist = useCallback(async () => {
+    if (!currentUser || currentUser.role !== 'customer') {
+      setWishlistItems([]);
+      return;
+    }
+    try {
+      const items = await apiRequest('/customer/wishlist');
+      setWishlistItems(Array.isArray(items) ? items : []);
+    } catch {
+      // Keep current state on transient failure
+    }
+  }, [currentUser]);
+
+  useEffect(() => {
+    loadWishlist();
+  }, [loadWishlist, customerRefreshKey]);
 
   useEffect(() => {
     let active = true;
@@ -67,10 +89,42 @@ export default function App() {
     };
   }, [search, selectedCategory, availableOnly, catalogVersion]);
 
+  const wishlistIds = useMemo(
+    () => new Set(wishlistItems.map((item) => Number(item.equipment_id))),
+    [wishlistItems]
+  );
+
+  async function handleToggleWishlist(equipmentId) {
+    if (!currentUser) {
+      setResumeBookingAfterAuth(false);
+      setAuthOpen(true);
+      return;
+    }
+    if (currentUser.role !== 'customer' || togglingWishlistId) return;
+
+    const eqId = Number(equipmentId);
+    const alreadySaved = wishlistIds.has(eqId);
+    setTogglingWishlistId(eqId);
+    try {
+      if (alreadySaved) {
+        await apiRequest(`/customer/wishlist/${eqId}`, { method: 'DELETE' });
+      } else {
+        await apiRequest(`/customer/wishlist/${eqId}`, { method: 'POST' });
+      }
+      await loadWishlist();
+      setCustomerRefreshKey((k) => k + 1);
+    } catch {
+      // Ignore error
+    } finally {
+      setTogglingWishlistId(null);
+    }
+  }
+
   function handleLogout() {
     clearAuthSession();
     setToken('');
     setCurrentUser(null);
+    setWishlistItems([]);
     setActiveView('catalog');
   }
 
@@ -87,7 +141,7 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[#F7F3EE] text-[#302C2A]">
+    <div className="flex min-h-screen flex-col bg-[#F7F3EE] text-[#302C2A]">
       <NavBar
         currentUser={currentUser}
         activeView={activeView}
@@ -99,37 +153,58 @@ export default function App() {
         onLogout={handleLogout}
       />
 
-      {activeView === 'catalog' && (
-        <CatalogSection
-          currentUser={currentUser}
-          gearList={gearList}
-          loading={loading}
-          error={error}
-          search={search}
-          setSearch={setSearch}
-          selectedCategory={selectedCategory}
-          setSelectedCategory={setSelectedCategory}
-          availableOnly={availableOnly}
-          setAvailableOnly={setAvailableOnly}
-          onSelectGear={(id) => setSelectedGearId(id)}
-        />
-      )}
+      <div className="flex-1">
+        {activeView === 'catalog' && (
+          <CatalogSection
+            currentUser={currentUser}
+            gearList={gearList}
+            loading={loading}
+            error={error}
+            search={search}
+            setSearch={setSearch}
+            selectedCategory={selectedCategory}
+            setSelectedCategory={setSelectedCategory}
+            availableOnly={availableOnly}
+            setAvailableOnly={setAvailableOnly}
+            wishlistIds={wishlistIds}
+            togglingWishlistId={togglingWishlistId}
+            onToggleWishlist={handleToggleWishlist}
+            onSelectGear={(id) => setSelectedGearId(id)}
+          />
+        )}
 
-      {activeView === 'customer' && currentUser && (
-        <CustomerPortal currentUser={currentUser} refreshKey={customerRefreshKey} />
-      )}
+        {activeView === 'customer' && currentUser && (
+          <CustomerPortal
+            currentUser={currentUser}
+            refreshKey={customerRefreshKey}
+            onBrowseCatalog={() => setActiveView('catalog')}
+            onSelectGear={(equipmentId) => {
+              setActiveView('catalog');
+              setSelectedGearId(equipmentId);
+            }}
+            onWishlistChanged={loadWishlist}
+          />
+        )}
 
-      {activeView === 'admin' && currentUser?.role === 'admin' && (
-        <AdminDashboard
-          token={token}
-          onCatalogChanged={() => setCatalogVersion((v) => v + 1)}
-        />
-      )}
+        {activeView === 'admin' && currentUser?.role === 'admin' && (
+          <AdminDashboard
+            token={token}
+            onCatalogChanged={() => setCatalogVersion((v) => v + 1)}
+          />
+        )}
+      </div>
+
+      <StudioFooter onNavigateCatalog={() => setActiveView('catalog')} />
 
       <GearModal
         gearId={selectedGearId}
         currentUser={currentUser}
         shippingRates={shippingRates}
+        isWishlisted={selectedGearId ? wishlistIds.has(Number(selectedGearId)) : false}
+        togglingWishlist={
+          selectedGearId ? Number(togglingWishlistId) === Number(selectedGearId) : false
+        }
+        onToggleWishlist={handleToggleWishlist}
         onClose={() => setSelectedGearId(null)}
         onRequireAuth={() => {
           setResumeBookingAfterAuth(true);

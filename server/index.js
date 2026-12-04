@@ -7,6 +7,7 @@ const pool = require('./db');
 const authRoutes = require('./routes/auth');
 const equipmentRoutes = require('./routes/equipment');
 const bookingRoutes = require('./routes/bookings');
+const customerRoutes = require('./routes/customer');
 const adminRoutes = require('./routes/admin');
 
 const app = express();
@@ -44,6 +45,7 @@ app.get('/api/shipping-rates', async (req, res) => {
 app.use('/api/auth', authRoutes);
 app.use('/api/equipment', equipmentRoutes);
 app.use('/api/bookings', bookingRoutes);
+app.use('/api/customer', customerRoutes);
 app.use('/api/admin', adminRoutes);
 
 app.listen(PORT, () => {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { apiRequest, resolveMediaUrl } from '../services/api';
 
 const FIXED_TIME_SLOTS = [
@@ -117,6 +117,17 @@ function formatSlotSummary(dateStr, slotValue) {
   return `${formattedDate} · ${slotObj?.label || slotValue}`;
 }
 
+function formatReviewDate(val) {
+  if (!val) return '';
+  const d = new Date(val);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+  });
+}
+
 const PAYMENT_INSTRUCTIONS = {
   gcash: 'GCash · LENSORA Studio (0917-555-0194) — Include your full name in the transfer note.',
   maya: 'Maya · LENSORA Studio (0918-555-0142) — Send upfront slot payment & enter reference.',
@@ -128,6 +139,9 @@ export default function GearModal({
   gearId,
   currentUser,
   shippingRates = [],
+  isWishlisted = false,
+  togglingWishlist = false,
+  onToggleWishlist,
   onClose,
   onRequireAuth,
   onBookingCreated,
@@ -136,6 +150,13 @@ export default function GearModal({
   const [details, setDetails] = useState(null);
   const [availability, setAvailability] = useState(null);
   const [loading, setLoading] = useState(false);
+
+  const [eligibleGearBookings, setEligibleGearBookings] = useState([]);
+  const [selectedReviewBookingId, setSelectedReviewBookingId] = useState('');
+  const [rating, setRating] = useState(5);
+  const [comment, setComment] = useState('');
+  const [submittingReview, setSubmittingReview] = useState(false);
+  const [reviewMessage, setReviewMessage] = useState({ type: '', text: '' });
 
   const tomorrow = useMemo(() => new Date(Date.now() + 24 * 60 * 60 * 1000), []);
   const threeDaysLater = useMemo(() => new Date(Date.now() + 3 * 24 * 60 * 60 * 1000), []);
@@ -182,34 +203,45 @@ export default function GearModal({
     }
   }, [deliveryOptions, form.shipping_rate_id]);
 
-  useEffect(() => {
+  const loadGearAndReviews = useCallback(async () => {
     if (!gearId) return;
-    let cancelled = false;
     setLoading(true);
     setError('');
+    try {
+      const [eqRes, availRes] = await Promise.all([
+        apiRequest(`/equipment/${gearId}`),
+        apiRequest(`/equipment/${gearId}/availability`),
+      ]);
+      setDetails(eqRes || null);
+      setAvailability(availRes || null);
+
+      if (currentUser) {
+        const revRes = await apiRequest('/customer/reviews').catch(() => null);
+        const elig = Array.isArray(revRes?.eligible_bookings)
+          ? revRes.eligible_bookings.filter(
+              (item) => Number(item.equipment_id) === Number(gearId) && !item.existing_review_id
+            )
+          : [];
+        setEligibleGearBookings(elig);
+        setSelectedReviewBookingId(elig[0] ? String(elig[0].booking_id) : '');
+      } else {
+        setEligibleGearBookings([]);
+        setSelectedReviewBookingId('');
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to load camera details');
+    } finally {
+      setLoading(false);
+    }
+  }, [gearId, currentUser]);
+
+  useEffect(() => {
+    if (!gearId) return;
     setCreatedBooking(null);
     setActiveShot(null);
-
-    Promise.all([
-      apiRequest(`/equipment/${gearId}`),
-      apiRequest(`/equipment/${gearId}/availability`),
-    ])
-      .then(([eqRes, availRes]) => {
-        if (cancelled) return;
-        setDetails(eqRes || null);
-        setAvailability(availRes || null);
-      })
-      .catch((err) => {
-        if (!cancelled) setError(err.message || 'Failed to load camera details');
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [gearId]);
+    setReviewMessage({ type: '', text: '' });
+    loadGearAndReviews();
+  }, [gearId, loadGearAndReviews]);
 
   if (!gearId) return null;
 
@@ -225,6 +257,9 @@ export default function GearModal({
     : Array.isArray(gear?.sample_shots)
     ? gear.sample_shots.slice(0, 6)
     : [];
+
+  const reviews = Array.isArray(details?.reviews) ? details.reviews : [];
+  const avgRating = Number(details?.avg_rating || 0);
 
   const startIso = combineDateAndSlot(form.start_date, form.start_slot);
   const endIso = combineDateAndSlot(form.end_date, form.end_slot);
@@ -256,6 +291,31 @@ export default function GearModal({
     month: 'long',
     year: 'numeric',
   });
+
+  async function handleReviewSubmit(e) {
+    e.preventDefault();
+    if (submittingReview || !selectedReviewBookingId) return;
+    setReviewMessage({ type: '', text: '' });
+    setSubmittingReview(true);
+    try {
+      await apiRequest('/customer/reviews', {
+        method: 'POST',
+        body: {
+          booking_id: Number(selectedReviewBookingId),
+          rating: Number(rating),
+          comment: comment.trim(),
+        },
+      });
+      setComment('');
+      setRating(5);
+      setReviewMessage({ type: 'success', text: 'Review submitted.' });
+      await loadGearAndReviews();
+    } catch (err) {
+      setReviewMessage({ type: 'error', text: err.message || 'Could not submit review.' });
+    } finally {
+      setSubmittingReview(false);
+    }
+  }
 
   async function handleSubmit(e) {
     e.preventDefault();
@@ -331,14 +391,31 @@ export default function GearModal({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close modal"
-            className="rounded-xl border border-[#E8D9CD] bg-white px-3 py-1.5 text-xs font-medium text-[#302C2A] hover:bg-[#F1E9E0]"
-          >
-            Close
-          </button>
+          <div className="flex items-center gap-2">
+            {(!currentUser || currentUser.role === 'customer') && onToggleWishlist && (
+              <button
+                type="button"
+                disabled={togglingWishlist}
+                onClick={() => onToggleWishlist(gear.id || gearId)}
+                className={`rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+                  isWishlisted
+                    ? 'border-[#302C2A] bg-[#302C2A] text-white'
+                    : 'border-[#E8D9CD] bg-white text-[#302C2A] hover:bg-[#F1E9E0]'
+                }`}
+              >
+                {isWishlisted ? '♥ Saved' : '♡ Save'}
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close modal"
+              className="rounded-xl border border-[#E8D9CD] bg-white px-3 py-1.5 text-xs font-medium text-[#302C2A] hover:bg-[#F1E9E0]"
+            >
+              Close
+            </button>
+          </div>
         </div>
 
         {loading ? (
@@ -377,7 +454,7 @@ export default function GearModal({
           </div>
         ) : (
           <div className="mt-6 grid gap-6 lg:grid-cols-12">
-            {/* Left Column: Calendar + Shot on This Camera */}
+            {/* Left Column: Calendar + Shot on This Camera + Renter Reviews */}
             <div className="space-y-6 lg:col-span-6">
               <div className="rounded-2xl border border-[#E8D9CD] bg-white p-4">
                 <div className="flex items-center justify-between gap-2">
@@ -449,7 +526,7 @@ export default function GearModal({
                 </div>
               </div>
 
-              {/* Shot on This Camera (Up to 6 Sample Shots · 3:4 Portrait & 4:3 Landscape) */}
+              {/* Shot on This Camera */}
               <div className="rounded-2xl border border-[#E8D9CD] bg-white p-4">
                 <div className="flex items-center justify-between">
                   <h3 className="text-sm font-semibold text-[#302C2A]">Shot on This Camera</h3>
@@ -501,9 +578,114 @@ export default function GearModal({
                     <img
                       src={activeShot.resolvedUrl}
                       alt={activeShot.caption || 'Sample shot preview'}
-                      className="mt-2 max-h-60 w-full rounded-lg object-contain bg-white"
+                      className="mt-2 max-h-60 w-full rounded-lg bg-white object-contain"
                     />
                   </div>
+                )}
+              </div>
+
+              {/* Renter Reviews & Ratings */}
+              <div className="rounded-2xl border border-[#E8D9CD] bg-white p-4 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold text-[#302C2A]">Renter Reviews</h3>
+                  {reviews.length > 0 && (
+                    <span className="rounded-full bg-[#F7F3EE] px-2.5 py-0.5 text-[11px] font-semibold text-[#302C2A]">
+                      ★ {avgRating.toFixed(1)} ({reviews.length})
+                    </span>
+                  )}
+                </div>
+
+                {reviews.length === 0 ? (
+                  <p className="mt-1.5 text-xs text-[#8B7468]">No reviews for this gear yet.</p>
+                ) : (
+                  <div className="mt-3 space-y-2.5">
+                    {reviews.map((rev) => (
+                      <div
+                        key={rev.id}
+                        className="rounded-xl border border-[#F1E9E0] bg-[#FBF8F4] p-3"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-[#302C2A]">
+                            {rev.reviewer_name || 'Renter'}
+                          </span>
+                          <span className="font-semibold text-[#302C2A]">
+                            {rev.rating} / 5 ★
+                          </span>
+                        </div>
+                        <p className="mt-1 text-[#51443C]">{rev.comment}</p>
+                        {rev.admin_reply && (
+                          <p className="mt-1.5 rounded-lg bg-white p-2 text-[11px] text-[#51443C]">
+                            <strong className="text-[#302C2A]">LENSORA Reply:</strong>{' '}
+                            {rev.admin_reply}
+                          </p>
+                        )}
+                        {rev.created_at && (
+                          <p className="mt-1 text-[10px] text-[#8B7468]">
+                            {formatReviewDate(rev.created_at)}
+                          </p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {eligibleGearBookings.length > 0 && (
+                  <form
+                    onSubmit={handleReviewSubmit}
+                    className="mt-4 space-y-2.5 border-t border-[#F1E9E0] pt-3"
+                  >
+                    <p className="text-[11px] font-semibold text-[#302C2A]">
+                      Rate &amp; Comment on Completed Rental
+                    </p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <select
+                        value={selectedReviewBookingId}
+                        onChange={(e) => setSelectedReviewBookingId(e.target.value)}
+                        className="rounded-lg border border-[#E8D9CD] bg-[#FBF8F4] px-2.5 py-1.5 text-xs"
+                      >
+                        {eligibleGearBookings.map((eb) => (
+                          <option key={eb.booking_id} value={eb.booking_id}>
+                            {eb.booking_ref}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={rating}
+                        onChange={(e) => setRating(Number(e.target.value))}
+                        className="rounded-lg border border-[#E8D9CD] bg-[#FBF8F4] px-2.5 py-1.5 text-xs"
+                      >
+                        <option value={5}>5 Stars</option>
+                        <option value={4}>4 Stars</option>
+                        <option value={3}>3 Stars</option>
+                        <option value={2}>2 Stars</option>
+                        <option value={1}>1 Star</option>
+                      </select>
+                    </div>
+                    <textarea
+                      rows={2}
+                      required
+                      value={comment}
+                      onChange={(e) => setComment(e.target.value)}
+                      placeholder="Write your comment..."
+                      className="w-full rounded-lg border border-[#E8D9CD] bg-[#FBF8F4] px-2.5 py-1.5 text-xs"
+                    />
+                    {reviewMessage.text && (
+                      <p
+                        className={`text-[11px] font-medium ${
+                          reviewMessage.type === 'error' ? 'text-[#9E3528]' : 'text-[#2B6239]'
+                        }`}
+                      >
+                        {reviewMessage.text}
+                      </p>
+                    )}
+                    <button
+                      type="submit"
+                      disabled={submittingReview}
+                      className="rounded-lg bg-[#302C2A] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#51443C] disabled:opacity-50"
+                    >
+                      {submittingReview ? 'Submitting...' : 'Post Review'}
+                    </button>
+                  </form>
                 )}
               </div>
             </div>

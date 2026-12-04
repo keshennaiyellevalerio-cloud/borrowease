@@ -33,7 +33,7 @@ export default function NavBar({
             </span>
           </button>
 
-          <nav className="flex flex-wrap items-center gap-2 text-xs font-medium">
+          <nav aria-label="Primary Navigation" className="flex flex-wrap items-center gap-2 text-xs font-medium">
             <button
               type="button"
               onClick={() => setActiveView('catalog')}
