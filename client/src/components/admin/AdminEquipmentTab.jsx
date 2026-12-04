@@ -1,7 +1,59 @@
+import { useEffect, useMemo, useState } from 'react';
 import { resolveMediaUrl } from '../../services/api';
 
+const ACCESSORY_PRESETS = [
+  'Camera Strap',
+  'Battery',
+  'Charger',
+  'Camera Bag',
+  'Lens Cap',
+];
+
+function getItemStatusMeta(item) {
+  const total = Number(item.total_quantity || 0);
+  const avail = Number(item.available_quantity || 0);
+  const isInactive = item.status === 'Inactive' || Number(item.is_active) === 0;
+  const isMaintenance =
+    item.status === 'Maintenance' ||
+    item.status === 'Under Maintenance' ||
+    item.equipment_condition === 'Under Maintenance';
+  const isRented =
+    !isInactive &&
+    !isMaintenance &&
+    (item.status === 'Rented' ||
+      item.status === 'Reserved' ||
+      item.status === 'Fully Rented' ||
+      (total > 0 && avail <= 0));
+
+  if (isInactive) {
+    return {
+      key: 'Inactive',
+      label: 'Inactive',
+      pillClass: 'bg-[#ECE6DF] text-[#51443C]',
+    };
+  }
+  if (isMaintenance) {
+    return {
+      key: 'Maintenance',
+      label: 'Maintenance',
+      pillClass: 'bg-[#F9ECDC] text-[#9A6324]',
+    };
+  }
+  if (isRented) {
+    return {
+      key: 'Rented',
+      label: 'Rented',
+      pillClass: 'bg-[#E6EEF9] text-[#2F5B9E]',
+    };
+  }
+  return {
+    key: 'Available',
+    label: 'Available',
+    pillClass: 'bg-[#E4F0E7] text-[#2B6239]',
+  };
+}
+
 export default function AdminEquipmentTab({
-  section,
   categories,
   conditions,
   statuses,
@@ -26,292 +78,192 @@ export default function AdminEquipmentTab({
   localPreviewUrl,
   uploadError,
   uploadingImage,
-  shotForm,
-  setShotForm,
   onResetEditor,
   onBeginEdit,
   onFileInputChange,
   onRemoveImage,
   onGearSave,
-  onShotAdd,
+  onAutoGenerateCode,
   onOpenDetails,
   onRequestDelete,
 }) {
+  const [formMode, setFormMode] = useState(Boolean(editingId));
+  const [brandFilter, setBrandFilter] = useState('All');
+  const [isDragging, setIsDragging] = useState(false);
+  const [openMenuId, setOpenMenuId] = useState(null);
+  const [imageLoadError, setImageLoadError] = useState(false);
+
+  useEffect(() => {
+    if (editingId) {
+      setFormMode(true);
+    }
+  }, [editingId]);
+
+  useEffect(() => {
+    setImageLoadError(false);
+  }, [localPreviewUrl, gearForm.image_url]);
+
+  const brandOptions = useMemo(() => {
+    const set = new Set(
+      equipment.map((item) => String(item.brand || '').trim()).filter(Boolean)
+    );
+    return ['All', ...Array.from(set).sort((a, b) => a.localeCompare(b))];
+  }, [equipment]);
+
+  const summaryCounts = useMemo(() => {
+    let available = 0;
+    let rented = 0;
+    let maintenance = 0;
+    let inactive = 0;
+
+    for (const item of equipment) {
+      const meta = getItemStatusMeta(item);
+      if (meta.key === 'Available') available += 1;
+      else if (meta.key === 'Rented') rented += 1;
+      else if (meta.key === 'Maintenance') maintenance += 1;
+      else inactive += 1;
+    }
+
+    return {
+      total: equipment.length,
+      available,
+      rented,
+      maintenance,
+      inactive,
+    };
+  }, [equipment]);
+
+  const visibleGridItems = useMemo(() => {
+    if (brandFilter === 'All') return paginatedEquipment;
+    return paginatedEquipment.filter(
+      (item) => String(item.brand || '').toLowerCase() === brandFilter.toLowerCase()
+    );
+  }, [paginatedEquipment, brandFilter]);
+
+  const selectedAccessories = useMemo(() => {
+    return String(gearForm.included_accessories || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }, [gearForm.included_accessories]);
+
+  function toggleAccessory(label) {
+    const exists = selectedAccessories.some(
+      (acc) => acc.toLowerCase() === label.toLowerCase()
+    );
+    const next = exists
+      ? selectedAccessories.filter((acc) => acc.toLowerCase() !== label.toLowerCase())
+      : [...selectedAccessories, label];
+    setGearForm((prev) => ({ ...prev, included_accessories: next.join(', ') }));
+  }
+
+  function handleDropFile(e) {
+    e.preventDefault();
+    setIsDragging(false);
+    const file = e.dataTransfer?.files?.[0];
+    if (!file) return;
+    onFileInputChange({ target: { files: [file], value: '' } });
+  }
+
+  function handleCancelForm() {
+    onResetEditor();
+    setFormMode(false);
+  }
+
   const activeFormPreview = localPreviewUrl || resolveMediaUrl(gearForm.image_url);
 
-  return (
-    <div className="mt-6">
-      <div className="mb-6">
-        <h2 className="font-editorial text-3xl font-semibold">
-          {section === 'inventory' ? 'Inventory Management' : 'Equipment Management'}
-        </h2>
-        <p className="text-xs text-[#8B7468]">
-          Admin Studio · {section === 'inventory' ? 'Inventory' : 'Equipment'}
-        </p>
-      </div>
+  if (formMode) {
+    return (
+      <form id="add-equipment-form" onSubmit={onGearSave} className="space-y-6 pb-10">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-[#8B7468]">
+              EQUIPMENT MANAGEMENT
+            </p>
+            <h2 className="font-editorial mt-1 text-3xl font-semibold text-[#302C2A] sm:text-4xl">
+              {editingId ? 'Edit Camera' : 'Add Camera'}
+            </h2>
+            <p className="mt-1 text-xs text-[#51443C] sm:text-sm">
+              {editingId
+                ? 'Update camera specs, pricing, stock counts, or media.'
+                : 'Add a new camera body or kit to your studio inventory.'}
+            </p>
+          </div>
 
-      <div className="grid gap-8 lg:grid-cols-12">
-        <form
-          onSubmit={onGearSave}
-          className="space-y-4 rounded-2xl border border-[#E8D9CD] bg-white p-6 lg:col-span-5"
-        >
-          <div className="flex items-center justify-between">
-            <h3 className="font-editorial text-2xl font-semibold text-[#302C2A]">
-              {editingId ? 'Edit Equipment' : 'Add Equipment'}
-            </h3>
-            {editingId && (
-              <button
-                type="button"
-                onClick={onResetEditor}
-                className="text-xs text-[#8B7468] underline"
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={handleCancelForm}
+              className="rounded-xl border border-[#E8D9CD] bg-white px-4 py-2 text-xs font-medium text-[#302C2A] transition hover:bg-[#FBF8F4]"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={uploadingImage}
+              className="inline-flex items-center justify-center rounded-xl bg-[#302C2A] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[#51443C] disabled:opacity-60"
+            >
+              <span>
+                {uploadingImage
+                  ? 'Uploading...'
+                  : editingId
+                  ? 'Update Camera'
+                  : 'Save Camera'}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <div className="grid gap-5 lg:grid-cols-12">
+          <div className="space-y-5 lg:col-span-5">
+            <div className="rounded-2xl border border-[#E8D9CD] bg-[#FBF8F4] p-5">
+              <div className="flex items-center gap-2 text-sm font-semibold text-[#302C2A]">
+                <svg
+                  className="h-4 w-4 text-[#8B7468]"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                >
+                  <rect x="3" y="4" width="18" height="16" rx="2" />
+                  <circle cx="8.5" cy="9.5" r="1.5" />
+                  <path d="M21 15l-5-5L5 20" />
+                </svg>
+                <span>Camera Image</span>
+              </div>
+
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDragging(true);
+                }}
+                onDragLeave={() => setIsDragging(false)}
+                onDrop={handleDropFile}
+                className={`mt-3.5 rounded-xl border border-dashed p-5 text-center transition ${
+                  isDragging
+                    ? 'border-[#302C2A] bg-[#F1E9E0]'
+                    : 'border-[#DFCFC0] bg-white/80'
+                }`}
               >
-                New Item
-              </button>
-            )}
-          </div>
+                <div className="mx-auto flex h-9 w-9 items-center justify-center rounded-full bg-[#F7F3EE] text-[#8B7468]">
+                  <svg
+                    className="h-4 w-4"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                  >
+                    <path d="M12 16V4m0 0-4 4m4-4 4 4" />
+                    <path d="M20 16.5a4.5 4.5 0 0 0-3.2-4.3A6 6 0 0 0 5.2 10.6 4 4 0 0 0 6 18.5h13" />
+                  </svg>
+                </div>
+                <p className="mt-2.5 text-xs font-medium text-[#302C2A]">
+                  Drag and drop an image here
+                </p>
+                <p className="mt-0.5 text-[11px] text-[#8B7468]">or</p>
 
-          <div className="border-t border-[#E8D9CD] pt-3">
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-[#8B7468]">
-              Basic Information
-            </p>
-            <div className="mt-2 grid gap-3 sm:grid-cols-2">
-              <div>
-                <label className="block text-xs font-medium">Item Code (auto if blank)</label>
-                <input
-                  type="text"
-                  placeholder="e.g. SNY-A7IV-101"
-                  value={gearForm.item_code}
-                  onChange={(e) => setGearForm({ ...gearForm, item_code: e.target.value })}
-                  className="mt-1 w-full rounded-lg border border-[#E8D9CD] px-3 py-2 text-xs"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium">Equipment Name *</label>
-                <input
-                  type="text"
-                  placeholder="e.g. Sony A7 IV"
-                  value={gearForm.name}
-                  onChange={(e) => setGearForm({ ...gearForm, name: e.target.value })}
-                  required
-                  className="mt-1 w-full rounded-lg border border-[#E8D9CD] px-3 py-2 text-xs"
-                />
-              </div>
-            </div>
-            <div className="mt-3 grid gap-3 sm:grid-cols-2">
-              <div>
-                <label className="block text-xs font-medium">Brand *</label>
-                <input
-                  type="text"
-                  placeholder="Sony, Canon, Fujifilm..."
-                  value={gearForm.brand}
-                  onChange={(e) => setGearForm({ ...gearForm, brand: e.target.value })}
-                  required
-                  className="mt-1 w-full rounded-lg border border-[#E8D9CD] px-3 py-2 text-xs"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium">Category *</label>
-                <select
-                  value={gearForm.category}
-                  onChange={(e) => setGearForm({ ...gearForm, category: e.target.value })}
-                  className="mt-1 w-full rounded-lg border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
-                >
-                  {categories.map((c) => (
-                    <option key={c} value={c}>
-                      {c}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-            <div className="mt-3">
-              <label className="block text-xs font-medium">Description</label>
-              <textarea
-                rows={2}
-                placeholder="Editorial overview, mount, key highlights..."
-                value={gearForm.description}
-                onChange={(e) => setGearForm({ ...gearForm, description: e.target.value })}
-                className="mt-1 w-full rounded-lg border border-[#E8D9CD] px-3 py-2 text-xs"
-              />
-            </div>
-          </div>
-
-          <div className="border-t border-[#E8D9CD] pt-3">
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-[#8B7468]">
-              Pricing
-            </p>
-            <div className="mt-2 grid gap-3 sm:grid-cols-2">
-              <div>
-                <label className="block text-xs font-medium">Daily Rental Rate (₱) *</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0"
-                  placeholder="e.g. 2200"
-                  value={gearForm.daily_rate}
-                  onChange={(e) => setGearForm({ ...gearForm, daily_rate: e.target.value })}
-                  required
-                  className="mt-1 w-full rounded-lg border border-[#E8D9CD] px-3 py-2 text-xs"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium">Security Deposit (₱) *</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0"
-                  placeholder="e.g. 2000"
-                  value={gearForm.security_deposit}
-                  onChange={(e) =>
-                    setGearForm({ ...gearForm, security_deposit: e.target.value })
-                  }
-                  required
-                  className="mt-1 w-full rounded-lg border border-[#E8D9CD] px-3 py-2 text-xs"
-                />
-              </div>
-            </div>
-            <div className="mt-3">
-              <label className="block text-xs font-medium">
-                Late Return Fee Policy / Rate Note
-              </label>
-              <input
-                type="text"
-                placeholder="e.g. ₱500/hr grace period after 2 hrs"
-                value={gearForm.late_fee_note}
-                onChange={(e) => setGearForm({ ...gearForm, late_fee_note: e.target.value })}
-                className="mt-1 w-full rounded-lg border border-[#E8D9CD] px-3 py-2 text-xs"
-              />
-            </div>
-          </div>
-
-          <div className="border-t border-[#E8D9CD] pt-3">
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-[#8B7468]">
-              Inventory &amp; Availability
-            </p>
-            <div className="mt-2 grid gap-3 sm:grid-cols-2">
-              <div>
-                <label className="block text-xs font-medium">Total Stock Quantity *</label>
-                <input
-                  type="number"
-                  min="1"
-                  value={gearForm.total_quantity}
-                  onChange={(e) =>
-                    setGearForm({ ...gearForm, total_quantity: e.target.value })
-                  }
-                  required
-                  className="mt-1 w-full rounded-lg border border-[#E8D9CD] px-3 py-2 text-xs"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium">Available Quantity *</label>
-                <input
-                  type="number"
-                  min="0"
-                  value={gearForm.available_quantity}
-                  onChange={(e) =>
-                    setGearForm({ ...gearForm, available_quantity: e.target.value })
-                  }
-                  required
-                  className="mt-1 w-full rounded-lg border border-[#E8D9CD] px-3 py-2 text-xs"
-                />
-              </div>
-            </div>
-            <div className="mt-3 grid gap-3 sm:grid-cols-2">
-              <div>
-                <label className="block text-xs font-medium">Condition</label>
-                <select
-                  value={gearForm.equipment_condition}
-                  onChange={(e) =>
-                    setGearForm({ ...gearForm, equipment_condition: e.target.value })
-                  }
-                  className="mt-1 w-full rounded-lg border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
-                >
-                  {conditions.map((c) => (
-                    <option key={c} value={c}>
-                      {c}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-medium">Status</label>
-                <select
-                  value={gearForm.status}
-                  onChange={(e) => setGearForm({ ...gearForm, status: e.target.value })}
-                  className="mt-1 w-full rounded-lg border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
-                >
-                  {statuses.map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-          </div>
-
-          <div className="border-t border-[#E8D9CD] pt-3">
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-[#8B7468]">
-              Technical Specifications
-            </p>
-            <div className="mt-2 grid gap-3 sm:grid-cols-2">
-              <div>
-                <label className="block text-xs font-medium">Sensor Type / Format</label>
-                <input
-                  type="text"
-                  placeholder="Full-Frame Exmor R CMOS"
-                  value={gearForm.sensor_info}
-                  onChange={(e) => setGearForm({ ...gearForm, sensor_info: e.target.value })}
-                  className="mt-1 w-full rounded-lg border border-[#E8D9CD] px-3 py-2 text-xs"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium">Resolution / Megapixels</label>
-                <input
-                  type="text"
-                  placeholder="33MP / 4K 60p"
-                  value={gearForm.resolution}
-                  onChange={(e) => setGearForm({ ...gearForm, resolution: e.target.value })}
-                  className="mt-1 w-full rounded-lg border border-[#E8D9CD] px-3 py-2 text-xs"
-                />
-              </div>
-            </div>
-            <div className="mt-3">
-              <label className="block text-xs font-medium">Lens Mount / Compatibility</label>
-              <input
-                type="text"
-                placeholder="Sony E-mount lenses"
-                value={gearForm.lens_compatibility}
-                onChange={(e) =>
-                  setGearForm({ ...gearForm, lens_compatibility: e.target.value })
-                }
-                className="mt-1 w-full rounded-lg border border-[#E8D9CD] px-3 py-2 text-xs"
-              />
-            </div>
-            <div className="mt-3">
-              <label className="block text-xs font-medium">
-                Included Accessories (comma separated)
-              </label>
-              <input
-                type="text"
-                placeholder="2x NP-FZ100 Batteries, Dual Charger, Strap, 64GB SD Card"
-                value={gearForm.included_accessories}
-                onChange={(e) =>
-                  setGearForm({ ...gearForm, included_accessories: e.target.value })
-                }
-                className="mt-1 w-full rounded-lg border border-[#E8D9CD] px-3 py-2 text-xs"
-              />
-            </div>
-          </div>
-
-          <div className="border-t border-[#E8D9CD] pt-3">
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-[#8B7468]">
-              Equipment Image
-            </p>
-            <div className="mt-2 space-y-2.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <label className="cursor-pointer rounded-lg border border-[#E8D9CD] bg-[#F7F3EE] px-3 py-2 text-xs font-medium text-[#302C2A] hover:bg-[#F1E9E0]">
-                  {selectedFile ? 'Change Image File' : 'Upload Local Image'}
+                <label className="mt-2 inline-flex cursor-pointer items-center justify-center rounded-lg border border-[#E8D9CD] bg-white px-3.5 py-1.5 text-xs font-medium text-[#302C2A] hover:bg-[#F7F3EE]">
+                  <span>Choose File</span>
                   <input
                     type="file"
                     accept=".png,.jpg,.jpeg,image/png,image/jpeg"
@@ -319,247 +271,782 @@ export default function AdminEquipmentTab({
                     className="hidden"
                   />
                 </label>
-                {(selectedFile || gearForm.image_url) && (
-                  <button
-                    type="button"
-                    onClick={onRemoveImage}
-                    className="rounded-lg border border-[#E8D9CD] bg-white px-3 py-2 text-xs text-[#51443C] hover:bg-[#F7F3EE]"
-                  >
-                    Remove Image
-                  </button>
-                )}
+
+                <p className="mt-2.5 text-[11px] text-[#8B7468]">
+                  Supports: PNG, JPG, JPEG · Max size: 5MB
+                </p>
               </div>
-              <p className="text-[11px] text-[#8B7468]">
-                Accepted formats: PNG, JPG, JPEG · Max size: 5 MB. Or paste a direct image URL
-                below:
-              </p>
-              <input
-                type="text"
-                placeholder="https://... or /uploads/equipment/..."
-                value={gearForm.image_url}
-                onChange={(e) => setGearForm({ ...gearForm, image_url: e.target.value })}
-                className="w-full rounded-lg border border-[#E8D9CD] px-3 py-2 text-xs"
-              />
+
+              {activeFormPreview && (
+                <div className="mt-3.5 flex items-center justify-between gap-3 rounded-xl border border-[#E8D9CD] bg-white p-2.5">
+                  <div className="flex min-w-0 items-center gap-3">
+                    <div className="relative h-14 w-16 shrink-0">
+                      {!imageLoadError ? (
+                        <img
+                          src={activeFormPreview}
+                          alt={gearForm.name || 'Camera preview'}
+                          onError={() => setImageLoadError(true)}
+                          className="h-14 w-16 rounded-lg border border-[#E8D9CD] object-cover"
+                        />
+                      ) : (
+                        <div className="flex h-14 w-16 items-center justify-center rounded-lg border border-[#E8D9CD] bg-[#F7F3EE] text-[11px] font-medium text-[#8B7468]">
+                          No preview
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        onClick={onRemoveImage}
+                        title="Remove image"
+                        className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-[#302C2A] text-[11px] leading-none text-white hover:bg-[#51443C]"
+                      >
+                        ×
+                      </button>
+                    </div>
+
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-medium text-[#302C2A]">
+                        {selectedFile ? selectedFile.name : 'Direct image URL'}
+                      </p>
+                      {imageLoadError && (
+                        <p className="text-[11px] text-[#B46555]">
+                          Use &ldquo;Copy image address&rdquo; (.jpg/.png) or upload a file.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  <label className="shrink-0 cursor-pointer rounded-lg border border-[#E8D9CD] bg-[#FBF8F4] px-3 py-1.5 text-xs font-medium text-[#302C2A] hover:bg-[#F1E9E0]">
+                    <span>Change Image</span>
+                    <input
+                      type="file"
+                      accept=".png,.jpg,.jpeg,image/png,image/jpeg"
+                      onChange={onFileInputChange}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+              )}
 
               {uploadError && (
-                <p className="rounded-lg bg-[#D7B8AE]/60 px-3 py-2 text-xs font-medium text-[#302C2A]">
+                <p className="mt-2.5 rounded-lg bg-[#D7B8AE]/60 px-3 py-2 text-xs font-medium text-[#302C2A]">
                   {uploadError}
                 </p>
               )}
 
-              {selectedFile && (
-                <p className="text-[11px] text-[#51443C]">
-                  Selected file: <strong>{selectedFile.name}</strong> (
-                  {(selectedFile.size / (1024 * 1024)).toFixed(2)} MB)
-                </p>
-              )}
+              <div className="mt-3 flex items-center gap-2 text-[11px] uppercase tracking-wider text-[#8B7468]">
+                <span className="h-px flex-1 bg-[#E8D9CD]" />
+                <span>OR</span>
+                <span className="h-px flex-1 bg-[#E8D9CD]" />
+              </div>
 
-              {activeFormPreview && (
-                <div className="overflow-hidden rounded-lg border border-[#E8D9CD] bg-[#F7F3EE] p-2">
-                  <img
-                    src={activeFormPreview}
-                    alt="Equipment preview"
-                    className="h-36 w-full rounded object-cover"
+              <div className="mt-3">
+                <label className="block text-xs font-medium text-[#51443C]">
+                  Image URL (Optional)
+                </label>
+                <input
+                  type="text"
+                  placeholder="https://example.com/camera.jpg"
+                  value={gearForm.image_url}
+                  onChange={(e) => setGearForm({ ...gearForm, image_url: e.target.value })}
+                  className="mt-1.5 w-full rounded-xl border border-[#E8D9CD] bg-white px-3.5 py-2 text-xs text-[#302C2A] placeholder:text-[#A8968B] focus:border-[#302C2A] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-[#E8D9CD] bg-[#FBF8F4] p-5">
+              <div className="flex items-center gap-2 text-sm font-semibold text-[#302C2A]">
+                <svg
+                  className="h-4 w-4 text-[#8B7468]"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                >
+                  <path d="M9 11l3 3L22 4" />
+                  <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
+                </svg>
+                <span>Included Accessories</span>
+              </div>
+
+              <div className="mt-3.5 grid grid-cols-2 gap-x-4 gap-y-2.5 text-xs text-[#51443C]">
+                {ACCESSORY_PRESETS.map((acc) => {
+                  const checked = selectedAccessories.some(
+                    (item) => item.toLowerCase() === acc.toLowerCase()
+                  );
+                  return (
+                    <label
+                      key={acc}
+                      className="flex cursor-pointer items-center gap-2 select-none"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleAccessory(acc)}
+                        className="h-3.5 w-3.5 rounded border-[#D4C3B4] accent-[#302C2A]"
+                      />
+                      <span>{acc}</span>
+                    </label>
+                  );
+                })}
+              </div>
+
+              <div className="mt-3">
+                <input
+                  type="text"
+                  placeholder="Others (comma separated, e.g. SD Card, Strap)"
+                  value={gearForm.included_accessories}
+                  onChange={(e) =>
+                    setGearForm({ ...gearForm, included_accessories: e.target.value })
+                  }
+                  className="w-full rounded-xl border border-[#E8D9CD] bg-white px-3.5 py-2 text-xs text-[#302C2A] placeholder:text-[#A8968B] focus:border-[#302C2A] focus:outline-none"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-5 lg:col-span-7">
+            <div className="rounded-2xl border border-[#E8D9CD] bg-[#FBF8F4] p-5">
+              <div className="flex items-center gap-2 text-sm font-semibold text-[#302C2A]">
+                <svg
+                  className="h-4 w-4 text-[#8B7468]"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                >
+                  <line x1="8" y1="6" x2="21" y2="6" />
+                  <line x1="8" y1="12" x2="21" y2="12" />
+                  <line x1="8" y1="18" x2="21" y2="18" />
+                  <circle cx="4" cy="6" r="1" />
+                  <circle cx="4" cy="12" r="1" />
+                  <circle cx="4" cy="18" r="1" />
+                </svg>
+                <span>Basic Information</span>
+              </div>
+
+              <div className="mt-4 grid gap-3.5 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-medium text-[#51443C]">
+                    Item Code *
+                  </label>
+                  <div className="mt-1.5 flex items-center gap-2">
+                    <input
+                      type="text"
+                      placeholder="CAM-SON-104"
+                      value={gearForm.item_code}
+                      onChange={(e) =>
+                        setGearForm({ ...gearForm, item_code: e.target.value })
+                      }
+                      className="min-w-0 flex-1 rounded-xl border border-[#E8D9CD] bg-white px-3.5 py-2 text-xs text-[#302C2A] placeholder:text-[#A8968B] focus:border-[#302C2A] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onAutoGenerateCode
+                          ? onAutoGenerateCode()
+                          : setGearForm((prev) => ({
+                              ...prev,
+                              item_code: `CAM-${Math.floor(1000 + Math.random() * 9000)}`,
+                            }))
+                      }
+                      className="shrink-0 rounded-xl border border-[#E8D9CD] bg-white px-3 py-2 text-xs font-medium text-[#51443C] hover:bg-[#F7F3EE]"
+                    >
+                      Auto-generate
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[#51443C]">
+                    Camera Name *
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Sony Alpha 7 IV"
+                    value={gearForm.name}
+                    onChange={(e) => setGearForm({ ...gearForm, name: e.target.value })}
+                    required
+                    className="mt-1.5 w-full rounded-xl border border-[#E8D9CD] bg-white px-3.5 py-2 text-xs text-[#302C2A] placeholder:text-[#A8968B] focus:border-[#302C2A] focus:outline-none"
                   />
                 </div>
-              )}
-            </div>
-          </div>
 
-          <button
-            type="submit"
-            disabled={uploadingImage}
-            className="w-full rounded-lg bg-[#302C2A] py-2.5 text-xs font-semibold text-white hover:bg-[#51443C] disabled:opacity-60"
-          >
-            {uploadingImage
-              ? 'Uploading Image...'
-              : editingId
-              ? 'Save Equipment Changes'
-              : 'Add Equipment to Catalog'}
-          </button>
+                <div>
+                  <label className="block text-xs font-medium text-[#51443C]">
+                    Brand *
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Sony"
+                    value={gearForm.brand}
+                    onChange={(e) => setGearForm({ ...gearForm, brand: e.target.value })}
+                    required
+                    className="mt-1.5 w-full rounded-xl border border-[#E8D9CD] bg-white px-3.5 py-2 text-xs text-[#302C2A] placeholder:text-[#A8968B] focus:border-[#302C2A] focus:outline-none"
+                  />
+                </div>
 
-          <div className="mt-6 border-t border-[#E8D9CD] pt-5">
-            <h4 className="font-editorial text-lg font-semibold">Add Sample Shot</h4>
-            <div className="mt-3 space-y-2.5">
-              <select
-                value={shotForm.equipment_id}
-                onChange={(e) => setShotForm({ ...shotForm, equipment_id: e.target.value })}
-                className="w-full rounded-lg border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
-              >
-                {equipment.map((eq) => (
-                  <option key={eq.id} value={eq.id}>
-                    {eq.name}
-                  </option>
-                ))}
-              </select>
-              <input
-                type="text"
-                placeholder="Sample shot image URL"
-                value={shotForm.image_url}
-                onChange={(e) => setShotForm({ ...shotForm, image_url: e.target.value })}
-                className="w-full rounded-lg border border-[#E8D9CD] px-3 py-2 text-xs"
-              />
-              <input
-                type="text"
-                placeholder="Caption (e.g. Shot on Sony A7IV, 50mm f/1.4)"
-                value={shotForm.caption}
-                onChange={(e) => setShotForm({ ...shotForm, caption: e.target.value })}
-                className="w-full rounded-lg border border-[#E8D9CD] px-3 py-2 text-xs"
-              />
-              <button
-                type="button"
-                onClick={onShotAdd}
-                className="w-full rounded-lg bg-[#51443C] py-2 text-xs font-semibold text-white hover:bg-[#302C2A]"
-              >
-                Add Sample Shot
-              </button>
-            </div>
-          </div>
-        </form>
+                <div>
+                  <label className="block text-xs font-medium text-[#51443C]">
+                    Category *
+                  </label>
+                  <select
+                    value={gearForm.category}
+                    onChange={(e) => setGearForm({ ...gearForm, category: e.target.value })}
+                    className="mt-1.5 w-full rounded-xl border border-[#E8D9CD] bg-white px-3.5 py-2 text-xs text-[#302C2A] focus:border-[#302C2A] focus:outline-none"
+                  >
+                    {categories.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
 
-        <div className="space-y-4 lg:col-span-7">
-          <div className="rounded-2xl border border-[#E8D9CD] bg-white p-4">
-            <div className="grid gap-3 sm:grid-cols-2">
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search name, brand, or item code..."
-                className="rounded-lg border border-[#E8D9CD] px-3 py-2 text-xs"
-              />
-              <select
-                value={categoryFilter}
-                onChange={(e) => setCategoryFilter(e.target.value)}
-                className="rounded-lg border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
-              >
-                <option value="All">All Categories</option>
-                {categories.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
-                className="rounded-lg border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
-              >
-                <option value="All">All Availability Statuses</option>
-                {statuses.map((s) => (
-                  <option key={s} value={s}>
-                    {s}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={sortBy}
-                onChange={(e) => setSortBy(e.target.value)}
-                className="rounded-lg border border-[#E8D9CD] bg-white px-3 py-2 text-xs"
-              >
-                <option value="name_asc">Sort: Name (A–Z)</option>
-                <option value="price_asc">Sort: Price (Low to High)</option>
-                <option value="price_desc">Sort: Price (High to Low)</option>
-                <option value="avail_desc">Sort: Availability (High to Low)</option>
-                <option value="avail_asc">Sort: Availability (Low to High)</option>
-              </select>
+              <div className="mt-3.5">
+                <label className="block text-xs font-medium text-[#51443C]">
+                  Description *
+                </label>
+                <textarea
+                  rows={3}
+                  placeholder="Enter camera description..."
+                  value={gearForm.description}
+                  onChange={(e) => setGearForm({ ...gearForm, description: e.target.value })}
+                  className="mt-1.5 w-full rounded-xl border border-[#E8D9CD] bg-white px-3.5 py-2 text-xs text-[#302C2A] placeholder:text-[#A8968B] focus:border-[#302C2A] focus:outline-none"
+                />
+              </div>
             </div>
-          </div>
 
-          {paginatedEquipment.length === 0 ? (
-            <div className="rounded-2xl border border-[#E8D9CD] bg-white p-8 text-center text-xs text-[#8B7468]">
-              No equipment matches your current search or filter criteria.
-            </div>
-          ) : (
-            paginatedEquipment.map((item) => {
-              const total = Number(item.total_quantity || 0);
-              const avail = Number(item.available_quantity || 0);
-              const rented = Math.max(0, total - avail);
-              const thumbSrc = resolveMediaUrl(item.image_url);
-              return (
-                <div
-                  key={item.id}
-                  className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[#E8D9CD] bg-white p-4"
-                >
-                  <div className="flex items-center gap-3.5">
-                    {thumbSrc && (
-                      <img
-                        src={thumbSrc}
-                        alt={item.name}
-                        className="h-16 w-20 rounded-lg border border-[#E8D9CD] object-cover"
-                      />
-                    )}
-                    <div>
-                      <span className="text-[11px] font-semibold uppercase text-[#8B7468]">
-                        {item.item_code ? `${item.item_code} · ` : ''}
-                        {item.brand ? `${item.brand} · ` : ''}
-                        {item.category}
-                      </span>
-                      <h4 className="font-editorial text-xl font-semibold">{item.name}</h4>
-                      <p className="text-xs text-[#51443C]">
-                        ₱{Number(item.daily_rate).toLocaleString()}/day · Deposit: ₱
-                        {Number(item.security_deposit || 0).toLocaleString()}
-                      </p>
-                      <p className="mt-1 text-[11px] text-[#51443C]">
-                        Total: <strong>{total}</strong> · Rented: <strong>{rented}</strong> ·
-                        Available: <strong>{avail}</strong>
-                      </p>
-                      <span className="mt-1 inline-block rounded bg-[#F7F3EE] px-2 py-0.5 text-[11px]">
-                        {item.equipment_condition} · {item.status}
-                      </span>
-                    </div>
+            <div className="grid gap-5 sm:grid-cols-2">
+              <div className="rounded-2xl border border-[#E8D9CD] bg-[#FBF8F4] p-5">
+                <div className="flex items-center gap-2 text-sm font-semibold text-[#302C2A]">
+                  <svg
+                    className="h-4 w-4 text-[#8B7468]"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                  >
+                    <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z" />
+                    <circle cx="7" cy="7" r="1.5" />
+                  </svg>
+                  <span>Pricing</span>
+                </div>
+
+                <div className="mt-3.5 grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-[#51443C]">
+                      Daily Rate (₱) *
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      placeholder="1800"
+                      value={gearForm.daily_rate}
+                      onChange={(e) =>
+                        setGearForm({ ...gearForm, daily_rate: e.target.value })
+                      }
+                      required
+                      className="mt-1.5 w-full rounded-xl border border-[#E8D9CD] bg-white px-3.5 py-2 text-xs text-[#302C2A] placeholder:text-[#A8968B] focus:border-[#302C2A] focus:outline-none"
+                    />
                   </div>
-                  <div className="flex flex-wrap gap-2 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => onOpenDetails(item)}
-                      className="rounded-lg border border-[#E8D9CD] bg-[#F7F3EE] px-3 py-1.5 font-medium text-[#302C2A] hover:bg-[#F1E9E0]"
-                    >
-                      Details
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onBeginEdit(item)}
-                      className="rounded-lg border border-[#E8D9CD] px-3 py-1.5 hover:bg-[#F7F3EE]"
-                    >
-                      Edit
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onRequestDelete(item)}
-                      className="rounded-lg border border-[#D7B8AE] px-3 py-1.5 text-[#51443C] hover:bg-[#D7B8AE]/30"
-                    >
-                      Delete
-                    </button>
+                  <div>
+                    <label className="block text-xs font-medium text-[#51443C]">
+                      Deposit (₱) *
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      placeholder="1500"
+                      value={gearForm.security_deposit}
+                      onChange={(e) =>
+                        setGearForm({ ...gearForm, security_deposit: e.target.value })
+                      }
+                      required
+                      className="mt-1.5 w-full rounded-xl border border-[#E8D9CD] bg-white px-3.5 py-2 text-xs text-[#302C2A] placeholder:text-[#A8968B] focus:border-[#302C2A] focus:outline-none"
+                    />
                   </div>
                 </div>
-              );
-            })
-          )}
 
-          <div className="flex items-center justify-between rounded-2xl border border-[#E8D9CD] bg-white px-4 py-3 text-xs">
-            <span className="text-[#51443C]">
-              Showing {filteredCount} item{filteredCount === 1 ? '' : 's'} · Page {safePage} of{' '}
-              {totalPages}
-            </span>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                disabled={safePage <= 1}
-                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                className="rounded-lg border border-[#E8D9CD] px-3 py-1.5 disabled:opacity-40"
-              >
-                Previous
-              </button>
-              <button
-                type="button"
-                disabled={safePage >= totalPages}
-                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                className="rounded-lg border border-[#E8D9CD] px-3 py-1.5 disabled:opacity-40"
-              >
-                Next
-              </button>
+                <div className="mt-3">
+                  <label className="block text-xs font-medium text-[#51443C]">
+                    Late Return Fee (₱) (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="500"
+                    value={gearForm.late_fee_note}
+                    onChange={(e) =>
+                      setGearForm({ ...gearForm, late_fee_note: e.target.value })
+                    }
+                    className="mt-1.5 w-full rounded-xl border border-[#E8D9CD] bg-white px-3.5 py-2 text-xs text-[#302C2A] placeholder:text-[#A8968B] focus:border-[#302C2A] focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-[#E8D9CD] bg-[#FBF8F4] p-5">
+                <div className="flex items-center gap-2 text-sm font-semibold text-[#302C2A]">
+                  <svg
+                    className="h-4 w-4 text-[#8B7468]"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.8"
+                  >
+                    <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" />
+                    <path d="m3.3 7 8.7 5 8.7-5M12 22V12" />
+                  </svg>
+                  <span>Inventory</span>
+                </div>
+
+                <div className="mt-3.5 grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-[#51443C]">
+                      Total Qty *
+                    </label>
+                    <input
+                      type="number"
+                      min="1"
+                      value={gearForm.total_quantity}
+                      onChange={(e) =>
+                        setGearForm({ ...gearForm, total_quantity: e.target.value })
+                      }
+                      required
+                      className="mt-1.5 w-full rounded-xl border border-[#E8D9CD] bg-white px-3.5 py-2 text-xs text-[#302C2A] focus:border-[#302C2A] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#51443C]">
+                      Available Qty *
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      value={gearForm.available_quantity}
+                      onChange={(e) =>
+                        setGearForm({ ...gearForm, available_quantity: e.target.value })
+                      }
+                      required
+                      className="mt-1.5 w-full rounded-xl border border-[#E8D9CD] bg-white px-3.5 py-2 text-xs text-[#302C2A] focus:border-[#302C2A] focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="mt-3 grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-[#51443C]">
+                      Condition
+                    </label>
+                    <select
+                      value={gearForm.equipment_condition}
+                      onChange={(e) =>
+                        setGearForm({ ...gearForm, equipment_condition: e.target.value })
+                      }
+                      className="mt-1.5 w-full rounded-xl border border-[#E8D9CD] bg-white px-3.5 py-2 text-xs text-[#302C2A] focus:border-[#302C2A] focus:outline-none"
+                    >
+                      {conditions.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#51443C]">
+                      Status
+                    </label>
+                    <select
+                      value={gearForm.status}
+                      onChange={(e) => setGearForm({ ...gearForm, status: e.target.value })}
+                      className="mt-1.5 w-full rounded-xl border border-[#E8D9CD] bg-white px-3.5 py-2 text-xs text-[#302C2A] focus:border-[#302C2A] focus:outline-none"
+                    >
+                      {statuses.map((s) => (
+                        <option key={s} value={s}>
+                          {s}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-[#E8D9CD] bg-[#FBF8F4] p-5">
+              <div className="flex items-center gap-2 text-sm font-semibold text-[#302C2A]">
+                <svg
+                  className="h-4 w-4 text-[#8B7468]"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                >
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                  <path d="M14 2v6h6M8 13h8M8 17h5" />
+                </svg>
+                <span>Additional Details</span>
+              </div>
+
+              <div className="mt-3.5 grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-medium text-[#51443C]">
+                    Specifications (Optional)
+                  </label>
+                  <textarea
+                    rows={2}
+                    placeholder="e.g. 33MP full-frame, 4K 60p..."
+                    value={gearForm.resolution}
+                    onChange={(e) => setGearForm({ ...gearForm, resolution: e.target.value })}
+                    className="mt-1.5 w-full rounded-xl border border-[#E8D9CD] bg-white px-3.5 py-2 text-xs text-[#302C2A] placeholder:text-[#A8968B] focus:border-[#302C2A] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#51443C]">
+                    Notes (Optional)
+                  </label>
+                  <textarea
+                    rows={2}
+                    placeholder="e.g. Sensor cleaned, dual card slots..."
+                    value={gearForm.sensor_info}
+                    onChange={(e) => setGearForm({ ...gearForm, sensor_info: e.target.value })}
+                    className="mt-1.5 w-full rounded-xl border border-[#E8D9CD] bg-white px-3.5 py-2 text-xs text-[#302C2A] placeholder:text-[#A8968B] focus:border-[#302C2A] focus:outline-none"
+                  />
+                </div>
+              </div>
             </div>
           </div>
+        </div>
+      </form>
+    );
+  }
+
+  return (
+    <div id="view-equipment-panel" className="space-y-6 pb-10">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-[#8B7468]">
+            EQUIPMENT MANAGEMENT
+          </p>
+          <h2 className="font-editorial mt-1 text-3xl font-semibold text-[#302C2A] sm:text-4xl">
+            View Equipment
+          </h2>
+          <p className="mt-1 text-xs text-[#51443C] sm:text-sm">
+            Manage your camera inventory, availability, and daily rental rates.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            onResetEditor();
+            setFormMode(true);
+          }}
+          className="inline-flex items-center justify-center rounded-xl bg-[#302C2A] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[#51443C]"
+        >
+          <span>+ Add Camera</span>
+        </button>
+      </div>
+
+      {/* Consistent-Height Filter & Search Toolbar */}
+      <div className="flex flex-wrap items-center gap-2.5">
+        <input
+          type="text"
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          placeholder="Search camera, brand, or code..."
+          className="w-full rounded-xl border border-[#E8D9CD] bg-white px-3.5 py-2 text-xs text-[#302C2A] placeholder:text-[#A8968B] focus:border-[#302C2A] focus:outline-none sm:w-64"
+        />
+
+        <select
+          value={categoryFilter}
+          onChange={(e) => setCategoryFilter(e.target.value)}
+          className="rounded-xl border border-[#E8D9CD] bg-white px-3.5 py-2 text-xs text-[#302C2A] focus:border-[#302C2A] focus:outline-none"
+        >
+          <option value="All">All Categories</option>
+          {categories.map((c) => (
+            <option key={c} value={c}>
+              {c}
+            </option>
+          ))}
+        </select>
+
+        <select
+          value={brandFilter}
+          onChange={(e) => setBrandFilter(e.target.value)}
+          className="rounded-xl border border-[#E8D9CD] bg-white px-3.5 py-2 text-xs text-[#302C2A] focus:border-[#302C2A] focus:outline-none"
+        >
+          {brandOptions.map((b) => (
+            <option key={b} value={b}>
+              {b === 'All' ? 'All Brands' : b}
+            </option>
+          ))}
+        </select>
+
+        <select
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+          className="rounded-xl border border-[#E8D9CD] bg-white px-3.5 py-2 text-xs text-[#302C2A] focus:border-[#302C2A] focus:outline-none"
+        >
+          <option value="All">All Status</option>
+          <option value="Available">Available</option>
+          <option value="Fully Rented">Rented</option>
+          <option value="Maintenance">Maintenance</option>
+          <option value="Inactive">Inactive</option>
+        </select>
+
+        <select
+          value={sortBy}
+          onChange={(e) => setSortBy(e.target.value)}
+          className="rounded-xl border border-[#E8D9CD] bg-[#FBF8F4] px-3.5 py-2 text-xs font-medium text-[#302C2A] focus:border-[#302C2A] focus:outline-none"
+        >
+          <option value="name_asc">Sort: Name (A–Z)</option>
+          <option value="price_asc">Sort: Rate (Low to High)</option>
+          <option value="price_desc">Sort: Rate (High to Low)</option>
+          <option value="avail_desc">Sort: Most Available</option>
+        </select>
+      </div>
+
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+        <div className="flex items-center gap-3 rounded-xl border border-[#E8D9CD] bg-[#FBF8F4] px-4 py-3.5">
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#F1E9E0] text-[#8B7468]">
+            <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+              <path d="M4 8h3l2-3h6l2 3h3a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2Z" />
+              <circle cx="12" cy="13" r="3" />
+            </svg>
+          </span>
+          <div>
+            <p className="text-xl font-semibold leading-tight text-[#302C2A]">
+              {summaryCounts.total}
+            </p>
+            <p className="text-xs text-[#8B7468]">Total Cameras</p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-3 rounded-xl border border-[#E8D9CD] bg-[#FBF8F4] px-4 py-3.5">
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#E4F0E7] text-[#3B7A4B]">
+            <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+              <circle cx="12" cy="12" r="9" />
+              <path d="m9 12 2 2 4-4" />
+            </svg>
+          </span>
+          <div>
+            <p className="text-xl font-semibold leading-tight text-[#302C2A]">
+              {summaryCounts.available}
+            </p>
+            <p className="text-xs text-[#8B7468]">Available</p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-3 rounded-xl border border-[#E8D9CD] bg-[#FBF8F4] px-4 py-3.5">
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#E6EEF9] text-[#3B629E]">
+            <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+              <rect x="3" y="5" width="18" height="16" rx="2" />
+              <path d="M16 3v4M8 3v4M3 10h18" />
+            </svg>
+          </span>
+          <div>
+            <p className="text-xl font-semibold leading-tight text-[#302C2A]">
+              {summaryCounts.rented}
+            </p>
+            <p className="text-xs text-[#8B7468]">Rented</p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-3 rounded-xl border border-[#E8D9CD] bg-[#FBF8F4] px-4 py-3.5">
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#F9ECDC] text-[#9A6324]">
+            <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+              <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76Z" />
+            </svg>
+          </span>
+          <div>
+            <p className="text-xl font-semibold leading-tight text-[#302C2A]">
+              {summaryCounts.maintenance}
+            </p>
+            <p className="text-xs text-[#8B7468]">Maintenance</p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-3 rounded-xl border border-[#E8D9CD] bg-[#FBF8F4] px-4 py-3.5">
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#F1E9E0] text-[#8B7468]">
+            <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+              <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" />
+            </svg>
+          </span>
+          <div>
+            <p className="text-xl font-semibold leading-tight text-[#302C2A]">
+              {summaryCounts.inactive}
+            </p>
+            <p className="text-xs text-[#8B7468]">Inactive</p>
+          </div>
+        </div>
+      </div>
+
+      {visibleGridItems.length === 0 ? (
+        <div className="rounded-2xl border border-[#E8D9CD] bg-[#FBF8F4] p-10 text-center text-xs text-[#8B7468]">
+          No cameras match your current filter.
+        </div>
+      ) : (
+        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+          {visibleGridItems.map((item) => {
+            const meta = getItemStatusMeta(item);
+            const avail = Number(item.available_quantity || 0);
+            const thumb = resolveMediaUrl(item.image_url);
+            const rating = item.rating || item.average_rating || '4.8';
+            const reviewsCount = item.reviews_count || item.review_count || 18;
+
+            return (
+              <div
+                key={item.id}
+                className="relative flex flex-col justify-between rounded-2xl border border-[#E8D9CD] bg-[#FBF8F4] p-4 transition hover:border-[#CBB8A6]"
+              >
+                <div>
+                  <div className="relative flex h-36 items-center justify-center rounded-xl bg-white p-3">
+                    <span
+                      className={`absolute right-2.5 top-2.5 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${meta.pillClass}`}
+                    >
+                      <span className="h-1.5 w-1.5 rounded-full bg-current" />
+                      {meta.label}
+                    </span>
+
+                    {thumb ? (
+                      <img
+                        src={thumb}
+                        alt={item.name}
+                        className="max-h-28 w-auto object-contain"
+                      />
+                    ) : (
+                      <span className="text-xs font-medium text-[#8B7468]">No Image</span>
+                    )}
+                  </div>
+
+                  <h3 className="mt-3.5 text-sm font-semibold text-[#302C2A]">
+                    {item.name}
+                  </h3>
+                  <p className="text-xs text-[#8B7468]">
+                    {item.brand || 'LENSORA'} · {item.category}
+                  </p>
+
+                  <p className="mt-2 text-xs text-[#51443C]">
+                    <strong className="font-semibold text-[#302C2A]">
+                      ₱{Number(item.daily_rate || 0).toLocaleString()}/day
+                    </strong>{' '}
+                    <span className="text-[#8B7468]">
+                      | ₱{Number(item.security_deposit || 0).toLocaleString()} deposit
+                    </span>
+                  </p>
+
+                  <p className="mt-1 text-xs text-[#8B7468]">
+                    <span className="text-[#D49B35]">★</span>{' '}
+                    <strong className="font-medium text-[#302C2A]">{rating}</strong> ({reviewsCount}{' '}
+                    reviews)
+                  </p>
+
+                  <span className="mt-2 inline-block rounded-md bg-[#F3EAE0] px-2.5 py-0.5 text-xs font-medium text-[#51443C]">
+                    {avail} {avail === 1 ? 'unit available' : 'units available'}
+                  </span>
+                </div>
+
+                <div className="mt-4 flex items-center gap-1.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => onOpenDetails(item)}
+                    className="flex-1 rounded-lg border border-[#E8D9CD] bg-white px-2.5 py-1.5 text-xs font-medium text-[#302C2A] hover:bg-[#F7F3EE]"
+                  >
+                    View Details
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onBeginEdit(item)}
+                    className="inline-flex items-center justify-center rounded-lg border border-[#E8D9CD] bg-white px-2.5 py-1.5 text-xs font-medium text-[#302C2A] hover:bg-[#F7F3EE]"
+                  >
+                    <span>Edit</span>
+                  </button>
+
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOpenMenuId((prev) => (prev === item.id ? null : item.id))
+                      }
+                      aria-label="More actions"
+                      className="rounded-lg border border-[#E8D9CD] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#51443C] hover:bg-[#F7F3EE]"
+                    >
+                      ⋮
+                    </button>
+
+                    {openMenuId === item.id && (
+                      <div
+                        onMouseLeave={() => setOpenMenuId(null)}
+                        className="absolute bottom-9 right-0 z-20 w-28 rounded-xl border border-[#E8D9CD] bg-white py-1 text-xs shadow-sm"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenuId(null);
+                            onBeginEdit(item);
+                          }}
+                          className="block w-full px-3 py-1.5 text-left text-[#302C2A] hover:bg-[#F7F3EE]"
+                        >
+                          Edit Camera
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenuId(null);
+                            onRequestDelete(item);
+                          }}
+                          className="block w-full px-3 py-1.5 text-left text-[#8E3B2E] hover:bg-[#F9ECEA]"
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs text-[#8B7468]">
+        <span>
+          Showing {visibleGridItems.length} of {filteredCount} cameras
+        </span>
+
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            disabled={safePage <= 1}
+            onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+            className="h-7 w-7 rounded-lg border border-[#E8D9CD] bg-white text-xs text-[#302C2A] disabled:opacity-40"
+          >
+            &lt;
+          </button>
+
+          {Array.from({ length: totalPages }, (_, idx) => idx + 1).map((pageNum) => (
+            <button
+              key={pageNum}
+              type="button"
+              onClick={() => setCurrentPage(pageNum)}
+              className={`h-7 w-7 rounded-lg text-xs font-medium ${
+                pageNum === safePage
+                  ? 'bg-[#302C2A] text-white'
+                  : 'border border-[#E8D9CD] bg-white text-[#302C2A] hover:bg-[#FBF8F4]'
+              }`}
+            >
+              {pageNum}
+            </button>
+          ))}
+
+          <button
+            type="button"
+            disabled={safePage >= totalPages}
+            onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+            className="h-7 w-7 rounded-lg border border-[#E8D9CD] bg-white text-xs text-[#302C2A] disabled:opacity-40"
+          >
+            &gt;
+          </button>
         </div>
       </div>
     </div>

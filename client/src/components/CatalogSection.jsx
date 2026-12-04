@@ -3,11 +3,7 @@ const CATEGORIES = [
   'Mirrorless Cameras',
   'DSLR Cameras',
   'Film Cameras',
-  'Camera Lenses',
   'Action Cameras',
-  'Lighting Equipment',
-  'Tripods',
-  'Camera Accessories',
 ];
 
 export default function CatalogSection({
@@ -70,7 +66,7 @@ export default function CatalogSection({
               Curated Inventory
             </p>
             <h2 className="font-editorial mt-1 text-3xl font-semibold text-[#302C2A] sm:text-4xl">
-              Camera &amp; Equipment Catalog
+              Camera &amp; Catalog
             </h2>
           </div>
 

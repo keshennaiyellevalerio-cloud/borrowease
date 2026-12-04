@@ -15,19 +15,17 @@ const CATEGORIES = [
   'Mirrorless Cameras',
   'DSLR Cameras',
   'Film Cameras',
-  'Camera Lenses',
   'Action Cameras',
-  'Lighting Equipment',
-  'Tripods',
-  'Camera Accessories',
 ];
+
+const CAMERA_CATEGORIES_SET = new Set(CATEGORIES);
 
 const CONDITIONS = ['Excellent', 'Good', 'Fair', 'Under Maintenance'];
 const STATUSES = ['Available', 'Fully Rented', 'Maintenance', 'Inactive'];
 const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/jpg', 'image/png'];
 const ALLOWED_IMAGE_EXTS = ['.jpg', '.jpeg', '.png'];
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
-const ITEMS_PER_PAGE = 6;
+const ITEMS_PER_PAGE = 8;
 
 const EMPTY_GEAR = {
   item_code: '',
@@ -67,10 +65,10 @@ function generateItemCode(brand, name) {
       .slice(0, 3)
       .toUpperCase() || 'LNS';
   const n =
-    String(name || 'GEAR')
+    String(name || 'CAM')
       .replace(/[^a-zA-Z0-9]/g, '')
       .slice(0, 4)
-      .toUpperCase() || 'GEAR';
+      .toUpperCase() || 'CAM';
   const suffix = Math.floor(100 + Math.random() * 900);
   return `${b}-${n}-${suffix}`;
 }
@@ -118,13 +116,6 @@ export default function AdminDashboard({ onCatalogChanged }) {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailData, setDetailData] = useState(null);
 
-  const [shotForm, setShotForm] = useState({
-    equipment_id: '',
-    image_url: '',
-    caption: '',
-    photo_type: 'Sample Shot',
-  });
-
   const [inspectingId, setInspectingId] = useState(null);
   const [returnForm, setReturnForm] = useState({
     return_condition: 'good',
@@ -155,13 +146,14 @@ export default function AdminDashboard({ onCatalogChanged }) {
       ]);
       setOverview(overviewData || null);
       setBookings(Array.isArray(bookingsData) ? bookingsData : []);
-      const list = Array.isArray(eqData) ? eqData : [];
+      const list = Array.isArray(eqData)
+        ? eqData.filter((item) =>
+            CAMERA_CATEGORIES_SET.has(String(item.category || '').trim())
+          )
+        : [];
       setEquipment(list);
       setLogs(Array.isArray(logsData) ? logsData : []);
       setCustomers(Array.isArray(customersData) ? customersData : []);
-      if (list.length > 0 && !shotForm.equipment_id) {
-        setShotForm((prev) => ({ ...prev, equipment_id: String(list[0].id) }));
-      }
     } catch (err) {
       setError(err.message || 'Failed to load admin studio');
     } finally {
@@ -201,7 +193,9 @@ export default function AdminDashboard({ onCatalogChanged }) {
       item_code: item.item_code || '',
       name: item.name || '',
       brand: item.brand || '',
-      category: item.category || 'Mirrorless Cameras',
+      category: CAMERA_CATEGORIES_SET.has(String(item.category || '').trim())
+        ? item.category
+        : 'Mirrorless Cameras',
       description: item.description || '',
       sensor_info: item.sensor_info || '',
       resolution: item.resolution || '',
@@ -299,10 +293,10 @@ export default function AdminDashboard({ onCatalogChanged }) {
 
       if (editingId) {
         await apiRequest(`/admin/equipment/${editingId}`, { method: 'PUT', body: payload });
-        notify('Equipment updated');
+        notify('Camera updated');
       } else {
         await apiRequest('/admin/equipment', { method: 'POST', body: payload });
-        notify('New equipment added to LENSORA catalog');
+        notify('New camera added to LENSORA catalog');
       }
 
       resetGearEditor();
@@ -340,7 +334,7 @@ export default function AdminDashboard({ onCatalogChanged }) {
       const res = await apiRequest(`/admin/equipment/${item.id}/details`);
       setDetailData(res);
     } catch (err) {
-      setError(err.message || 'Failed to load equipment details');
+      setError(err.message || 'Failed to load camera details');
     } finally {
       setDetailLoading(false);
     }
@@ -423,26 +417,6 @@ export default function AdminDashboard({ onCatalogChanged }) {
     }
   }
 
-  async function handleShotAdd(e) {
-    e.preventDefault();
-    setError('');
-    try {
-      await apiRequest(`/admin/equipment/${shotForm.equipment_id}/sample-shots`, {
-        method: 'POST',
-        body: {
-          image_url: shotForm.image_url,
-          caption: shotForm.caption,
-          photo_type: shotForm.photo_type,
-        },
-      });
-      setShotForm((prev) => ({ ...prev, image_url: '', caption: '' }));
-      notify('Sample shot added to camera gallery');
-      await loadAll();
-    } catch (err) {
-      setError(err.message);
-    }
-  }
-
   const filteredEquipment = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const list = equipment.filter((item) => {
@@ -519,8 +493,8 @@ export default function AdminDashboard({ onCatalogChanged }) {
               <p className="font-editorial text-2xl font-bold tracking-tight text-[#302C2A]">
                 LENSORA.
               </p>
-              <p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-[#8B7468]">
-                Camera &amp; Gear Studio
+              <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-[#8B7468]">
+                Camera Studio
               </p>
             </div>
 
@@ -547,53 +521,41 @@ export default function AdminDashboard({ onCatalogChanged }) {
 
           <div className="rounded-xl border border-[#E8D9CD] bg-white p-3.5 text-xs">
             <p className="font-semibold text-[#302C2A]">LENSORA Studio Admin</p>
-            <p className="text-[11px] text-[#8B7468]">admin@lensora.com</p>
+            <p className="text-xs text-[#8B7468]">admin@lensora.com</p>
           </div>
         </aside>
 
         <main className="min-w-0 flex-1 px-4 py-6 sm:px-8">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="relative min-w-[240px] max-w-md flex-1">
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search equipment, bookings, or item code..."
-                className="w-full rounded-full border border-[#E8D9CD] bg-white px-4 py-2 text-xs text-[#302C2A] placeholder:text-[#8B7468] focus:border-[#302C2A] focus:outline-none"
-              />
-            </div>
-
-            <div className="flex flex-wrap gap-1.5 md:hidden">
-              {NAV_ITEMS.map((item) => (
-                <button
-                  key={item.key}
-                  type="button"
-                  onClick={() => setSection(item.key)}
-                  className={`rounded-lg px-2.5 py-1.5 text-[11px] font-medium ${
-                    section === item.key
-                      ? 'bg-[#302C2A] text-white'
-                      : 'border border-[#E8D9CD] bg-white text-[#51443C]'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
+          <div className="mb-4 flex flex-wrap gap-1.5 md:hidden">
+            {NAV_ITEMS.map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => setSection(item.key)}
+                className={`rounded-lg px-2.5 py-1.5 text-xs font-medium ${
+                  section === item.key
+                    ? 'bg-[#302C2A] text-white'
+                    : 'border border-[#E8D9CD] bg-white text-[#51443C]'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
           </div>
 
           {message && (
-            <div className="mt-4 rounded-xl border border-[#E8D9CD] bg-[#F1E9E0] px-4 py-2.5 text-xs font-medium text-[#302C2A]">
+            <div className="mb-4 rounded-xl border border-[#E8D9CD] bg-[#F1E9E0] px-4 py-2.5 text-xs font-medium text-[#302C2A]">
               {message}
             </div>
           )}
           {error && (
-            <div className="mt-4 rounded-xl bg-[#D7B8AE]/60 px-4 py-2.5 text-xs font-medium text-[#302C2A]">
+            <div className="mb-4 rounded-xl bg-[#D7B8AE]/60 px-4 py-2.5 text-xs font-medium text-[#302C2A]">
               {error}
             </div>
           )}
 
           {loading ? (
-            <div className="mt-6 rounded-2xl border border-[#E8D9CD] bg-white p-10 text-center text-sm text-[#8B7468]">
+            <div className="rounded-2xl border border-[#E8D9CD] bg-white p-10 text-center text-sm text-[#8B7468]">
               Loading LENSORA studio workspace...
             </div>
           ) : (
@@ -601,6 +563,7 @@ export default function AdminDashboard({ onCatalogChanged }) {
               {section === 'dashboard' && (
                 <AdminOverview
                   stats={stats}
+                  equipment={equipment}
                   categoryBreakdown={categoryBreakdown}
                   lowAvailabilityGear={lowAvailabilityGear}
                   bookings={bookings}
@@ -610,10 +573,17 @@ export default function AdminDashboard({ onCatalogChanged }) {
               )}
 
               {section === 'rentals' && (
-                <div className="mt-6">
-                  <div className="mb-2">
-                    <h2 className="font-editorial text-3xl font-semibold">Rentals Management</h2>
-                    <p className="text-xs text-[#8B7468]">Admin Studio · Rentals</p>
+                <div>
+                  <div className="mb-3">
+                    <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-[#8B7468]">
+                      BOOKING OPERATIONS
+                    </p>
+                    <h2 className="font-editorial mt-1 text-3xl font-semibold text-[#302C2A] sm:text-4xl">
+                      Rentals Management
+                    </h2>
+                    <p className="mt-1 text-xs text-[#51443C] sm:text-sm">
+                      Review camera reservations, approvals, and active rentals.
+                    </p>
                   </div>
                   <AdminBookingsTab
                     bookings={bookings}
@@ -629,10 +599,17 @@ export default function AdminDashboard({ onCatalogChanged }) {
               )}
 
               {section === 'returns' && (
-                <div className="mt-6">
-                  <div className="mb-2">
-                    <h2 className="font-editorial text-3xl font-semibold">Returns Management</h2>
-                    <p className="text-xs text-[#8B7468]">Admin Studio · Returns &amp; Deposits</p>
+                <div>
+                  <div className="mb-3">
+                    <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-[#8B7468]">
+                      CHECK-IN &amp; DEPOSITS
+                    </p>
+                    <h2 className="font-editorial mt-1 text-3xl font-semibold text-[#302C2A] sm:text-4xl">
+                      Returns Management
+                    </h2>
+                    <p className="mt-1 text-xs text-[#51443C] sm:text-sm">
+                      Inspect returned cameras, log fees, and process deposit refunds.
+                    </p>
                   </div>
                   <AdminBookingsTab
                     bookings={returnBookings}
@@ -678,14 +655,17 @@ export default function AdminDashboard({ onCatalogChanged }) {
                   localPreviewUrl={localPreviewUrl}
                   uploadError={uploadError}
                   uploadingImage={uploadingImage}
-                  shotForm={shotForm}
-                  setShotForm={setShotForm}
                   onResetEditor={resetGearEditor}
                   onBeginEdit={beginEditGear}
                   onFileInputChange={handleFileInputChange}
                   onRemoveImage={handleRemoveImage}
                   onGearSave={handleGearSave}
-                  onShotAdd={handleShotAdd}
+                  onAutoGenerateCode={() =>
+                    setGearForm((prev) => ({
+                      ...prev,
+                      item_code: generateItemCode(prev.brand, prev.name),
+                    }))
+                  }
                   onOpenDetails={openEquipmentDetails}
                   onRequestDelete={setDeleteTarget}
                 />
