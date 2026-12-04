@@ -1,132 +1,141 @@
 const express = require('express');
+const router = express.Router();
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const db = require('../db');
+const pool = require('../db');
 
-const router = express.Router();
-const JWT_SECRET = process.env.JWT_SECRET || 'borrowease_secret_key_2026';
+const JWT_SECRET = process.env.JWT_SECRET || 'lensora_secret_key_change_me';
 
-const STRONG_PASSWORD_REGEX = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d).{8,}$/;
+// Middleware to verify JWT token
+function authenticateToken(req, res, next) {
+  const authHeader = req.headers.authorization;
+  const token = authHeader && authHeader.split(' ')[1];
+  if (!token) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
 
-function queryDb(sql, params = []) {
-  return new Promise((resolve, reject) => {
-    if (typeof db.promise === 'function') {
-      db.promise()
-        .query(sql, params)
-        .then(([rows]) => resolve(rows))
-        .catch(reject);
-      return;
+  jwt.verify(token, JWT_SECRET, (err, decoded) => {
+    if (err) {
+      return res.status(403).json({ error: 'Invalid or expired session' });
     }
-
-    const maybePromise = db.query(sql, params, (err, rows) => {
-      if (err) return reject(err);
-      resolve(rows);
-    });
-
-    if (maybePromise && typeof maybePromise.then === 'function') {
-      maybePromise.then(([rows]) => resolve(rows)).catch(reject);
-    }
+    req.user = decoded;
+    next();
   });
 }
 
-// POST /api/auth/register — creates a borrower account by default
+// POST /api/auth/register (Customer registration)
 router.post('/register', async (req, res) => {
-  const { full_name, student_id, email, password, confirm_password } = req.body;
-
-  if (!full_name || !student_id || !email || !password) {
-    return res
-      .status(400)
-      .json({ message: 'Full name, ID number, email, and password are required.' });
-  }
-
-  const cleanName = full_name.trim();
-  const cleanId = String(student_id).trim();
-  const cleanEmail = email.trim().toLowerCase();
-
-  if (cleanId.length < 3) {
-    return res.status(400).json({ message: 'Please enter a valid school ID number.' });
-  }
-
-  if (!STRONG_PASSWORD_REGEX.test(password)) {
-    return res.status(400).json({
-      message:
-        'Password must be at least 8 characters and include an uppercase letter, lowercase letter, and number.',
-    });
-  }
-
-  if (confirm_password !== undefined && password !== confirm_password) {
-    return res.status(400).json({ message: 'Passwords do not match.' });
-  }
-
   try {
-    const existingEmail = await queryDb('SELECT id FROM users WHERE email = ?', [cleanEmail]);
-    if (existingEmail.length > 0) {
-      return res.status(409).json({ message: 'An account with this email already exists.' });
+    const { full_name, email, phone_number, password, confirm_password } = req.body;
+
+    if (!full_name || !email || !password) {
+      return res.status(400).json({ error: 'Full name, email, and password are required' });
     }
 
-    const existingId = await queryDb('SELECT id FROM users WHERE student_id = ?', [cleanId]);
-    if (existingId.length > 0) {
-      return res.status(409).json({ message: 'This ID number is already registered.' });
+    if (confirm_password !== undefined && password !== confirm_password) {
+      return res.status(400).json({ error: 'Passwords do not match' });
     }
 
-    const password_hash = await bcrypt.hash(password, 10);
-    const result = await queryDb(
-      'INSERT INTO users (full_name, student_id, email, password_hash, role) VALUES (?, ?, ?, ?, ?)',
-      [cleanName, cleanId, cleanEmail, password_hash, 'borrower']
+    if (password.length < 6) {
+      return res.status(400).json({ error: 'Password must be at least 6 characters' });
+    }
+
+    const cleanEmail = email.trim().toLowerCase();
+    const [[existing]] = await pool.query('SELECT id FROM users WHERE email = ?', [cleanEmail]);
+    if (existing) {
+      return res.status(409).json({ error: 'An account with this email already exists' });
+    }
+
+    const passwordHash = await bcrypt.hash(password, 10);
+
+    const [result] = await pool.query(
+      `INSERT INTO users (full_name, email, phone_number, password_hash, role)
+       VALUES (?, ?, ?, ?, 'customer')`,
+      [full_name.trim(), cleanEmail, phone_number ? phone_number.trim() : null, passwordHash]
     );
+
+    // Create empty wishlist for the new customer
+    await pool.query('INSERT IGNORE INTO wishlists (user_id) VALUES (?)', [result.insertId]);
 
     const user = {
       id: result.insertId,
-      full_name: cleanName,
-      student_id: cleanId,
+      full_name: full_name.trim(),
       email: cleanEmail,
-      role: 'borrower',
+      phone_number: phone_number ? phone_number.trim() : null,
+      role: 'customer',
+      account_status: 'active',
     };
 
-    const token = jwt.sign(user, JWT_SECRET, { expiresIn: '8h' });
-    return res.status(201).json({ token, user });
+    const token = jwt.sign({ id: user.id, email: user.email, role: user.role }, JWT_SECRET, {
+      expiresIn: '7d',
+    });
+
+    res.status(201).json({ token, user });
   } catch (err) {
     console.error('Register error:', err);
-    return res.status(500).json({ message: 'Server error while creating account.' });
+    res.status(500).json({ error: 'Registration failed' });
   }
 });
 
-// POST /api/auth/login — signs in admin or borrower
+// POST /api/auth/login (Customer & Admin login)
 router.post('/login', async (req, res) => {
-  const { email, password } = req.body;
-
-  if (!email || !password) {
-    return res.status(400).json({ message: 'Email and password are required.' });
-  }
-
   try {
+    const { email, password } = req.body;
+    if (!email || !password) {
+      return res.status(400).json({ error: 'Email and password are required' });
+    }
+
     const cleanEmail = email.trim().toLowerCase();
-    const rows = await queryDb('SELECT * FROM users WHERE email = ?', [cleanEmail]);
+    const [[user]] = await pool.query(
+      `SELECT id, full_name, email, phone_number, password_hash, role, account_status
+       FROM users
+       WHERE email = ?`,
+      [cleanEmail]
+    );
 
-    if (rows.length === 0) {
-      return res.status(401).json({ message: 'Invalid email or password.' });
+    if (!user) {
+      return res.status(401).json({ error: 'Invalid email or password' });
     }
 
-    const dbUser = rows[0];
-    const isMatch = await bcrypt.compare(password, dbUser.password_hash);
+    if (user.account_status === 'suspended') {
+      return res.status(403).json({ error: 'This account has been suspended' });
+    }
+
+    const isMatch = await bcrypt.compare(password, user.password_hash);
     if (!isMatch) {
-      return res.status(401).json({ message: 'Invalid email or password.' });
+      return res.status(401).json({ error: 'Invalid email or password' });
     }
 
-    const user = {
-      id: dbUser.id,
-      full_name: dbUser.full_name,
-      student_id: dbUser.student_id || null,
-      email: dbUser.email,
-      role: dbUser.role,
-    };
+    const token = jwt.sign({ id: user.id, email: user.email, role: user.role }, JWT_SECRET, {
+      expiresIn: '7d',
+    });
 
-    const token = jwt.sign(user, JWT_SECRET, { expiresIn: '8h' });
-    return res.json({ token, user });
+    const { password_hash, ...safeUser } = user;
+    res.json({ token, user: safeUser });
   } catch (err) {
     console.error('Login error:', err);
-    return res.status(500).json({ message: 'Server error while signing in.' });
+    res.status(500).json({ error: 'Sign-in failed' });
+  }
+});
+
+// GET /api/auth/me
+router.get('/me', authenticateToken, async (req, res) => {
+  try {
+    const [[user]] = await pool.query(
+      `SELECT id, full_name, email, phone_number, role, account_status, created_at
+       FROM users
+       WHERE id = ?`,
+      [req.user.id]
+    );
+    if (!user) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+    res.json({ user });
+  } catch (err) {
+    console.error('Auth me error:', err);
+    res.status(500).json({ error: 'Failed to load profile' });
   }
 });
 
 module.exports = router;
+module.exports.authenticateToken = authenticateToken;
