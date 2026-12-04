@@ -1,5 +1,33 @@
-import { useEffect, useState } from 'react';
-import { apiRequest } from '../services/api';
+import { useEffect, useMemo, useState } from 'react';
+import { apiRequest, getAuthToken } from '../services/api';
+import AdminBookingsTab from './admin/AdminBookingsTab';
+import AdminEquipmentTab from './admin/AdminEquipmentTab';
+import AdminInventoryTab from './admin/AdminInventoryTab';
+import { ConfirmDeleteModal, EquipmentDetailModal } from './admin/AdminModals';
+import AdminOverview from './admin/AdminOverview';
+import {
+  AdminCustomersTab,
+  AdminLogsTab,
+  AdminPaymentsTab,
+} from './admin/AdminSecondaryTab';
+
+const CATEGORIES = [
+  'Mirrorless Cameras',
+  'DSLR Cameras',
+  'Film Cameras',
+  'Camera Lenses',
+  'Action Cameras',
+  'Lighting Equipment',
+  'Tripods',
+  'Camera Accessories',
+];
+
+const CONDITIONS = ['Excellent', 'Good', 'Fair', 'Under Maintenance'];
+const STATUSES = ['Available', 'Fully Rented', 'Maintenance', 'Inactive'];
+const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/jpg', 'image/png'];
+const ALLOWED_IMAGE_EXTS = ['.jpg', '.jpeg', '.png'];
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const ITEMS_PER_PAGE = 6;
 
 const EMPTY_GEAR = {
   item_code: '',
@@ -13,12 +41,24 @@ const EMPTY_GEAR = {
   included_accessories: '',
   daily_rate: '',
   security_deposit: '',
+  late_fee_note: '',
   total_quantity: 1,
   available_quantity: 1,
   equipment_condition: 'Excellent',
   status: 'Available',
   image_url: '',
 };
+
+const NAV_ITEMS = [
+  { key: 'dashboard', label: 'Dashboard' },
+  { key: 'equipment', label: 'Equipment' },
+  { key: 'rentals', label: 'Rentals' },
+  { key: 'inventory', label: 'Inventory' },
+  { key: 'returns', label: 'Returns' },
+  { key: 'payments', label: 'Payments' },
+  { key: 'customers', label: 'Customers' },
+  { key: 'logs', label: 'Activity Logs' },
+];
 
 function generateItemCode(brand, name) {
   const b =
@@ -35,34 +75,49 @@ function generateItemCode(brand, name) {
   return `${b}-${n}-${suffix}`;
 }
 
-function formatDateTime(val) {
-  if (!val) return '—';
-  const d = new Date(val);
-  if (Number.isNaN(d.getTime())) return String(val);
-  return d.toLocaleString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-  });
+function validateImageFile(file) {
+  if (!file) return 'No file selected.';
+  const lowerName = (file.name || '').toLowerCase();
+  const hasValidExt = ALLOWED_IMAGE_EXTS.some((ext) => lowerName.endsWith(ext));
+  const hasValidMime = ALLOWED_IMAGE_TYPES.includes((file.type || '').toLowerCase());
+  if (!hasValidExt || !hasValidMime) {
+    return 'Unsupported format. Please upload a PNG, JPG, or JPEG image.';
+  }
+  if (file.size > MAX_IMAGE_BYTES) {
+    return 'File is too large. Maximum allowed image size is 5 MB.';
+  }
+  return '';
 }
 
 export default function AdminDashboard({ onCatalogChanged }) {
-  const [tab, setTab] = useState('bookings'); // 'bookings' | 'equipment' | 'logs'
-  const [stats, setStats] = useState(null);
+  const [section, setSection] = useState('dashboard');
+  const [overview, setOverview] = useState(null);
   const [bookings, setBookings] = useState([]);
   const [equipment, setEquipment] = useState([]);
+  const [customers, setCustomers] = useState([]);
   const [logs, setLogs] = useState([]);
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
 
-  // New / Edit Equipment form
+  const [searchQuery, setSearchQuery] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState('All');
+  const [statusFilter, setStatusFilter] = useState('All');
+  const [sortBy, setSortBy] = useState('name_asc');
+  const [currentPage, setCurrentPage] = useState(1);
+
   const [gearForm, setGearForm] = useState(EMPTY_GEAR);
   const [editingId, setEditingId] = useState(null);
+  const [selectedFile, setSelectedFile] = useState(null);
+  const [localPreviewUrl, setLocalPreviewUrl] = useState('');
+  const [uploadError, setUploadError] = useState('');
+  const [uploadingImage, setUploadingImage] = useState(false);
 
-  // Sample shot form
+  const [deleteTarget, setDeleteTarget] = useState(null);
+  const [detailModalOpen, setDetailModalOpen] = useState(false);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailData, setDetailData] = useState(null);
+
   const [shotForm, setShotForm] = useState({
     equipment_id: '',
     image_url: '',
@@ -70,7 +125,6 @@ export default function AdminDashboard({ onCatalogChanged }) {
     photo_type: 'Sample Shot',
   });
 
-  // Return inspection state
   const [inspectingId, setInspectingId] = useState(null);
   const [returnForm, setReturnForm] = useState({
     return_condition: 'good',
@@ -82,22 +136,31 @@ export default function AdminDashboard({ onCatalogChanged }) {
     inspection_notes: '',
   });
 
+  useEffect(() => {
+    return () => {
+      if (localPreviewUrl) URL.revokeObjectURL(localPreviewUrl);
+    };
+  }, [localPreviewUrl]);
+
   async function loadAll() {
     setLoading(true);
     setError('');
     try {
-      const [overviewData, bookingsData, eqData, logsData] = await Promise.all([
+      const [overviewData, bookingsData, eqData, logsData, customersData] = await Promise.all([
         apiRequest('/admin/overview'),
         apiRequest('/admin/bookings'),
         apiRequest('/admin/equipment'),
         apiRequest('/admin/activity-logs'),
+        apiRequest('/admin/customers').catch(() => []),
       ]);
-      setStats(overviewData?.stats || null);
+      setOverview(overviewData || null);
       setBookings(Array.isArray(bookingsData) ? bookingsData : []);
-      setEquipment(Array.isArray(eqData) ? eqData : []);
+      const list = Array.isArray(eqData) ? eqData : [];
+      setEquipment(list);
       setLogs(Array.isArray(logsData) ? logsData : []);
-      if (Array.isArray(eqData) && eqData.length > 0 && !shotForm.equipment_id) {
-        setShotForm((prev) => ({ ...prev, equipment_id: String(eqData[0].id) }));
+      setCustomers(Array.isArray(customersData) ? customersData : []);
+      if (list.length > 0 && !shotForm.equipment_id) {
+        setShotForm((prev) => ({ ...prev, equipment_id: String(list[0].id) }));
       }
     } catch (err) {
       setError(err.message || 'Failed to load admin studio');
@@ -110,9 +173,177 @@ export default function AdminDashboard({ onCatalogChanged }) {
     loadAll();
   }, []);
 
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [searchQuery, categoryFilter, statusFilter, sortBy, section]);
+
   function notify(msg) {
     setMessage(msg);
     setTimeout(() => setMessage(''), 3500);
+  }
+
+  function resetGearEditor() {
+    if (localPreviewUrl) URL.revokeObjectURL(localPreviewUrl);
+    setEditingId(null);
+    setGearForm(EMPTY_GEAR);
+    setSelectedFile(null);
+    setLocalPreviewUrl('');
+    setUploadError('');
+  }
+
+  function beginEditGear(item) {
+    if (localPreviewUrl) URL.revokeObjectURL(localPreviewUrl);
+    setEditingId(item.id);
+    setSelectedFile(null);
+    setLocalPreviewUrl('');
+    setUploadError('');
+    setGearForm({
+      item_code: item.item_code || '',
+      name: item.name || '',
+      brand: item.brand || '',
+      category: item.category || 'Mirrorless Cameras',
+      description: item.description || '',
+      sensor_info: item.sensor_info || '',
+      resolution: item.resolution || '',
+      lens_compatibility: item.lens_compatibility || '',
+      included_accessories: item.included_accessories || '',
+      daily_rate: item.daily_rate ?? '',
+      security_deposit: item.security_deposit ?? '',
+      late_fee_note: item.late_fee_note || '',
+      total_quantity: item.total_quantity ?? 1,
+      available_quantity: item.available_quantity ?? 1,
+      equipment_condition: item.equipment_condition || 'Excellent',
+      status: item.status || 'Available',
+      image_url: item.image_url || '',
+    });
+    setSection('equipment');
+  }
+
+  function handleFileInputChange(e) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const validationMsg = validateImageFile(file);
+    if (validationMsg) {
+      setUploadError(validationMsg);
+      return;
+    }
+
+    if (localPreviewUrl) URL.revokeObjectURL(localPreviewUrl);
+    const preview = URL.createObjectURL(file);
+    setUploadError('');
+    setSelectedFile(file);
+    setLocalPreviewUrl(preview);
+  }
+
+  function handleRemoveImage() {
+    if (localPreviewUrl) URL.revokeObjectURL(localPreviewUrl);
+    setSelectedFile(null);
+    setLocalPreviewUrl('');
+    setUploadError('');
+    setGearForm((prev) => ({ ...prev, image_url: '' }));
+  }
+
+  async function uploadSelectedFileIfNeeded() {
+    if (!selectedFile) {
+      return gearForm.image_url ? String(gearForm.image_url).trim() : '';
+    }
+
+    setUploadingImage(true);
+    try {
+      const formData = new FormData();
+      formData.append('image', selectedFile);
+
+      const token = getAuthToken();
+      const baseUrl = (import.meta.env.VITE_API_BASE_URL || '/api').replace(/\/+$/, '');
+      const res = await fetch(`${baseUrl}/admin/equipment/upload-image`, {
+        method: 'POST',
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        body: formData,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `Image upload failed (${res.status})`);
+      }
+      return data.image_url;
+    } finally {
+      setUploadingImage(false);
+    }
+  }
+
+  async function handleGearSave(e) {
+    e.preventDefault();
+    setError('');
+    setUploadError('');
+    try {
+      const finalImageUrl = await uploadSelectedFileIfNeeded();
+      const cleanCode =
+        gearForm.item_code?.trim() || generateItemCode(gearForm.brand, gearForm.name);
+      const totalQty = Math.max(1, Number(gearForm.total_quantity) || 1);
+      const availQty = Math.max(
+        0,
+        Math.min(totalQty, Number(gearForm.available_quantity) || 0)
+      );
+
+      const payload = {
+        ...gearForm,
+        item_code: cleanCode,
+        daily_rate: Number(gearForm.daily_rate),
+        security_deposit: Number(gearForm.security_deposit || 0),
+        total_quantity: totalQty,
+        available_quantity: availQty,
+        image_url: finalImageUrl,
+        is_active: gearForm.status === 'Inactive' ? 0 : 1,
+      };
+
+      if (editingId) {
+        await apiRequest(`/admin/equipment/${editingId}`, { method: 'PUT', body: payload });
+        notify('Equipment updated');
+      } else {
+        await apiRequest('/admin/equipment', { method: 'POST', body: payload });
+        notify('New equipment added to LENSORA catalog');
+      }
+
+      resetGearEditor();
+      await loadAll();
+      if (onCatalogChanged) onCatalogChanged();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function confirmGearDelete() {
+    if (!deleteTarget) return;
+    setError('');
+    try {
+      await apiRequest(`/admin/equipment/${deleteTarget.id}`, { method: 'DELETE' });
+      notify(`Removed ${deleteTarget.name}`);
+      setDeleteTarget(null);
+      if (detailData?.equipment?.id === deleteTarget.id) {
+        setDetailModalOpen(false);
+        setDetailData(null);
+      }
+      await loadAll();
+      if (onCatalogChanged) onCatalogChanged();
+    } catch (err) {
+      setError(err.message);
+      setDeleteTarget(null);
+    }
+  }
+
+  async function openEquipmentDetails(item) {
+    setDetailModalOpen(true);
+    setDetailLoading(true);
+    setDetailData({ equipment: item });
+    try {
+      const res = await apiRequest(`/admin/equipment/${item.id}/details`);
+      setDetailData(res);
+    } catch (err) {
+      setError(err.message || 'Failed to load equipment details');
+    } finally {
+      setDetailLoading(false);
+    }
   }
 
   async function handleStatusChange(id, nextStatus, nextDeliveryStatus = null) {
@@ -192,48 +423,6 @@ export default function AdminDashboard({ onCatalogChanged }) {
     }
   }
 
-  async function handleGearSave(e) {
-    e.preventDefault();
-    setError('');
-    try {
-      const cleanCode =
-        gearForm.item_code?.trim() || generateItemCode(gearForm.brand, gearForm.name);
-      const payload = {
-        ...gearForm,
-        item_code: cleanCode,
-        daily_rate: Number(gearForm.daily_rate),
-        security_deposit: Number(gearForm.security_deposit || 0),
-        total_quantity: Number(gearForm.total_quantity),
-        available_quantity: Number(gearForm.available_quantity),
-      };
-      if (editingId) {
-        await apiRequest(`/admin/equipment/${editingId}`, { method: 'PUT', body: payload });
-        notify('Equipment updated');
-      } else {
-        await apiRequest('/admin/equipment', { method: 'POST', body: payload });
-        notify('New equipment added to LENSORA catalog');
-      }
-      setGearForm(EMPTY_GEAR);
-      setEditingId(null);
-      await loadAll();
-      if (onCatalogChanged) onCatalogChanged();
-    } catch (err) {
-      setError(err.message);
-    }
-  }
-
-  async function handleGearDelete(id) {
-    setError('');
-    try {
-      await apiRequest(`/admin/equipment/${id}`, { method: 'DELETE' });
-      notify('Equipment removed');
-      await loadAll();
-      if (onCatalogChanged) onCatalogChanged();
-    } catch (err) {
-      setError(err.message);
-    }
-  }
-
   async function handleShotAdd(e) {
     e.preventDefault();
     setError('');
@@ -254,553 +443,293 @@ export default function AdminDashboard({ onCatalogChanged }) {
     }
   }
 
+  const filteredEquipment = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const list = equipment.filter((item) => {
+      const matchesQuery =
+        !q ||
+        String(item.name || '').toLowerCase().includes(q) ||
+        String(item.brand || '').toLowerCase().includes(q) ||
+        String(item.item_code || '').toLowerCase().includes(q);
+
+      const matchesCategory = categoryFilter === 'All' || item.category === categoryFilter;
+
+      const total = Number(item.total_quantity || 0);
+      const avail = Number(item.available_quantity || 0);
+      const isInactive = item.status === 'Inactive' || Number(item.is_active) === 0;
+      const isMaintenance =
+        item.status === 'Maintenance' ||
+        item.status === 'Under Maintenance' ||
+        item.equipment_condition === 'Under Maintenance';
+      const isFullyRented =
+        !isInactive &&
+        !isMaintenance &&
+        (item.status === 'Rented' ||
+          item.status === 'Reserved' ||
+          item.status === 'Fully Rented' ||
+          (total > 0 && avail <= 0));
+
+      let matchesStatus = true;
+      if (statusFilter === 'Available') {
+        matchesStatus = !isInactive && !isMaintenance && !isFullyRented && avail > 0;
+      } else if (statusFilter === 'Fully Rented') {
+        matchesStatus = isFullyRented;
+      } else if (statusFilter === 'Maintenance') {
+        matchesStatus = isMaintenance;
+      } else if (statusFilter === 'Inactive') {
+        matchesStatus = isInactive;
+      }
+
+      return matchesQuery && matchesCategory && matchesStatus;
+    });
+
+    return [...list].sort((a, b) => {
+      if (sortBy === 'price_asc') return Number(a.daily_rate || 0) - Number(b.daily_rate || 0);
+      if (sortBy === 'price_desc') return Number(b.daily_rate || 0) - Number(a.daily_rate || 0);
+      if (sortBy === 'avail_desc')
+        return Number(b.available_quantity || 0) - Number(a.available_quantity || 0);
+      if (sortBy === 'avail_asc')
+        return Number(a.available_quantity || 0) - Number(b.available_quantity || 0);
+      return String(a.name || '').localeCompare(String(b.name || ''));
+    });
+  }, [equipment, searchQuery, categoryFilter, statusFilter, sortBy]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredEquipment.length / ITEMS_PER_PAGE));
+  const safePage = Math.min(currentPage, totalPages);
+  const paginatedEquipment = filteredEquipment.slice(
+    (safePage - 1) * ITEMS_PER_PAGE,
+    safePage * ITEMS_PER_PAGE
+  );
+
+  const stats = overview?.stats || null;
+  const popularGear = overview?.charts?.popular_gear || [];
+  const lowAvailabilityGear = overview?.charts?.low_availability_gear || [];
+  const categoryBreakdown = overview?.charts?.category_breakdown || [];
+  const returnBookings = useMemo(
+    () => bookings.filter((b) => ['active', 'overdue', 'completed'].includes(b.status)),
+    [bookings]
+  );
+
   return (
-    <section className="mx-auto max-w-6xl px-6 py-10 pb-20">
-      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#E8D9CD] pb-5">
-        <div>
-          <p className="text-xs font-semibold uppercase tracking-[0.2em] text-[#8B7468]">
-            LENSORA Studio Operations
-          </p>
-          <h2 className="font-editorial mt-1 text-3xl font-semibold text-[#302C2A] sm:text-4xl">
-            Admin Dashboard
-          </h2>
-        </div>
-
-        <div className="flex flex-wrap gap-2 text-xs font-medium">
-          {[
-            ['bookings', 'Bookings & Returns'],
-            ['equipment', 'Inventory & Sample Shots'],
-            ['logs', 'Activity Logs'],
-          ].map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              onClick={() => setTab(key)}
-              className={`rounded-lg px-4 py-2 ${
-                tab === key
-                  ? 'bg-[#302C2A] text-white'
-                  : 'border border-[#E8D9CD] bg-white text-[#51443C]'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* KPI Summary */}
-      {stats && (
-        <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          <div className="rounded-xl border border-[#E8D9CD] bg-white p-4">
-            <p className="text-xs text-[#8B7468]">Total Equipment Units</p>
-            <p className="mt-1 text-2xl font-semibold text-[#302C2A]">{stats.total_units}</p>
-          </div>
-          <div className="rounded-xl border border-[#E8D9CD] bg-white p-4">
-            <p className="text-xs text-[#8B7468]">Pending Bookings</p>
-            <p className="mt-1 text-2xl font-semibold text-[#302C2A]">{stats.pending_bookings}</p>
-          </div>
-          <div className="rounded-xl border border-[#E8D9CD] bg-white p-4">
-            <p className="text-xs text-[#8B7468]">Active Rentals</p>
-            <p className="mt-1 text-2xl font-semibold text-[#302C2A]">{stats.active_rentals}</p>
-          </div>
-          <div className="rounded-xl border border-[#E8D9CD] bg-white p-4">
-            <p className="text-xs text-[#8B7468]">Rental Revenue</p>
-            <p className="mt-1 text-2xl font-semibold text-[#302C2A]">
-              ₱{Number(stats.total_revenue || 0).toLocaleString()}
-            </p>
-          </div>
-        </div>
-      )}
-
-      {message && (
-        <div className="mt-4 rounded-lg bg-[#F1E9E0] px-4 py-2.5 text-xs font-medium text-[#302C2A]">
-          {message}
-        </div>
-      )}
-      {error && (
-        <div className="mt-4 rounded-lg bg-[#D7B8AE]/60 px-4 py-2.5 text-xs font-medium text-[#302C2A]">
-          {error}
-        </div>
-      )}
-
-      {loading ? (
-        <div className="mt-8 rounded-xl border border-[#E8D9CD] bg-white p-8 text-center text-sm text-[#8B7468]">
-          Loading studio records...
-        </div>
-      ) : (
-        <>
-          {tab === 'bookings' && (
-            <div className="mt-8 space-y-4">
-              {bookings.length === 0 ? (
-                <div className="rounded-xl border border-[#E8D9CD] bg-white p-8 text-center text-sm text-[#8B7468]">
-                  No reservations found yet.
-                </div>
-              ) : (
-                bookings.map((b) => (
-                  <div key={b.id} className="rounded-xl border border-[#E8D9CD] bg-white p-5">
-                    <div className="flex flex-wrap items-start justify-between gap-4">
-                      <div>
-                        <span className="text-xs font-semibold uppercase text-[#8B7468]">
-                          {b.booking_ref} · {b.customer_name} ({b.customer_email}) ·{' '}
-                          {String(b.fulfillment_type || 'pickup').toUpperCase()}
-                        </span>
-                        <h3 className="font-editorial text-2xl font-semibold text-[#302C2A]">
-                          {b.equipment_name || 'Camera Gear'} × {b.quantity || 1}
-                        </h3>
-                        <p className="mt-1 text-xs text-[#51443C]">
-                          <strong>Booked on:</strong> {formatDateTime(b.created_at)}
-                          {b.customer_phone ? ` · ${b.customer_phone}` : ''}
-                        </p>
-                        <p className="mt-0.5 text-xs text-[#51443C]">
-                          <strong>Rental Window:</strong> {formatDateTime(b.start_date)} →{' '}
-                          {formatDateTime(b.end_date)} ({b.rental_days || 1} day
-                          {(b.rental_days || 1) > 1 ? 's' : ''})
-                        </p>
-                        <p className="mt-0.5 text-xs text-[#51443C]">
-                          Total Due: ₱{Number(b.total_amount_due || 0).toLocaleString()} · Paid: ₱
-                          {Number(b.amount_paid || 0).toLocaleString()} (
-                          {b.payment_status || 'unpaid'}
-                          {b.payment_method ? ` via ${String(b.payment_method).toUpperCase()}` : ''}
-                          {b.payment_reference ? ` · Ref: ${b.payment_reference}` : ''}) · Deposit: ₱
-                          {Number(b.deposit_amount || 0).toLocaleString()} (
-                          {b.refund_status || 'held'})
-                        </p>
-                        {b.fulfillment_type === 'delivery' && b.delivery_address && (
-                          <p className="mt-0.5 text-xs text-[#8B7468]">
-                            <strong>Delivery Address:</strong> {b.delivery_address}
-                          </p>
-                        )}
-                      </div>
-                      <span className="rounded-full bg-[#F1E9E0] px-3 py-1 text-xs font-semibold capitalize">
-                        {String(b.status || '').replaceAll('_', ' ')}
-                      </span>
-                    </div>
-
-                    <div className="mt-4 flex flex-wrap gap-2">
-                      {b.status === 'pending' && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => handleStatusChange(b.id, 'approved')}
-                            className="rounded-lg bg-[#302C2A] px-3.5 py-1.5 text-xs font-medium text-white"
-                          >
-                            Approve
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleStatusChange(b.id, 'rejected')}
-                            className="rounded-lg border border-[#E8D9CD] bg-white px-3.5 py-1.5 text-xs font-medium text-[#51443C]"
-                          >
-                            Reject
-                          </button>
-                        </>
-                      )}
-                      {b.status === 'approved' && (
-                        <button
-                          type="button"
-                          onClick={() => handleStatusChange(b.id, 'preparing')}
-                          className="rounded-lg bg-[#302C2A] px-3.5 py-1.5 text-xs font-medium text-white"
-                        >
-                          Start Preparing Gear
-                        </button>
-                      )}
-                      {b.status === 'preparing' && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handleStatusChange(
-                              b.id,
-                              b.fulfillment_type === 'delivery'
-                                ? 'out_for_delivery'
-                                : 'ready_for_pickup',
-                              b.fulfillment_type === 'delivery' ? 'dispatched' : 'ready'
-                            )
-                          }
-                          className="rounded-lg bg-[#302C2A] px-3.5 py-1.5 text-xs font-medium text-white"
-                        >
-                          {b.fulfillment_type === 'delivery'
-                            ? 'Dispatch for Delivery'
-                            : 'Mark Ready for Pickup'}
-                        </button>
-                      )}
-                      {['ready_for_pickup', 'out_for_delivery'].includes(b.status) && (
-                        <button
-                          type="button"
-                          onClick={() => handleStatusChange(b.id, 'active', 'delivered')}
-                          className="rounded-lg bg-[#302C2A] px-3.5 py-1.5 text-xs font-medium text-white"
-                        >
-                          Release / Start Rental
-                        </button>
-                      )}
-                      {['active', 'overdue'].includes(b.status) && (
-                        <button
-                          type="button"
-                          onClick={() => openReturnInspector(b)}
-                          className="rounded-lg bg-[#51443C] px-3.5 py-1.5 text-xs font-medium text-white"
-                        >
-                          Inspect Return &amp; Deposit
-                        </button>
-                      )}
-                      {b.payment_status !== 'paid' &&
-                        !['cancelled', 'rejected'].includes(b.status) && (
-                          <button
-                            type="button"
-                            onClick={() => handleMarkPaid(b)}
-                            className="rounded-lg border border-[#E8D9CD] bg-[#F7F3EE] px-3.5 py-1.5 text-xs font-medium text-[#302C2A]"
-                          >
-                            Record Full Payment (₱
-                            {Number(b.total_amount_due || 0).toLocaleString()})
-                          </button>
-                        )}
-                    </div>
-
-                    {inspectingId === b.id && (
-                      <form
-                        onSubmit={(e) => handleReturnSubmit(e, b.id)}
-                        className="mt-4 grid gap-3 rounded-lg bg-[#F7F3EE] p-4 text-xs sm:grid-cols-4"
-                      >
-                        <div>
-                          <label className="block font-medium">Condition</label>
-                          <select
-                            value={returnForm.return_condition}
-                            onChange={(e) =>
-                              setReturnForm({ ...returnForm, return_condition: e.target.value })
-                            }
-                            className="mt-1 w-full rounded border border-[#E8D9CD] bg-white p-1.5"
-                          >
-                            <option value="good">Good</option>
-                            <option value="minor_wear">Minor Wear</option>
-                            <option value="damaged">Damaged</option>
-                            <option value="missing_parts">Missing Parts</option>
-                          </select>
-                        </div>
-                        <div>
-                          <label className="block font-medium">Late Fee (₱)</label>
-                          <input
-                            type="number"
-                            min={0}
-                            value={returnForm.late_fee}
-                            onChange={(e) =>
-                              setReturnForm({ ...returnForm, late_fee: e.target.value })
-                            }
-                            className="mt-1 w-full rounded border border-[#E8D9CD] bg-white p-1.5"
-                          />
-                        </div>
-                        <div>
-                          <label className="block font-medium">Damage / Extra Charges (₱)</label>
-                          <input
-                            type="number"
-                            min={0}
-                            value={returnForm.additional_charges}
-                            onChange={(e) =>
-                              setReturnForm({
-                                ...returnForm,
-                                additional_charges: e.target.value,
-                              })
-                            }
-                            className="mt-1 w-full rounded border border-[#E8D9CD] bg-white p-1.5"
-                          />
-                        </div>
-                        <div>
-                          <label className="block font-medium">Deposit Refund (₱)</label>
-                          <input
-                            type="number"
-                            min={0}
-                            value={returnForm.deposit_refund_amount}
-                            onChange={(e) =>
-                              setReturnForm({
-                                ...returnForm,
-                                deposit_refund_amount: e.target.value,
-                              })
-                            }
-                            className="mt-1 w-full rounded border border-[#E8D9CD] bg-white p-1.5"
-                          />
-                        </div>
-                        <div className="sm:col-span-2">
-                          <label className="block font-medium">Missing Accessories / Notes</label>
-                          <input
-                            type="text"
-                            placeholder="e.g. All batteries & charger returned"
-                            value={returnForm.inspection_notes}
-                            onChange={(e) =>
-                              setReturnForm({
-                                ...returnForm,
-                                inspection_notes: e.target.value,
-                              })
-                            }
-                            className="mt-1 w-full rounded border border-[#E8D9CD] bg-white p-1.5"
-                          />
-                        </div>
-                        <div className="flex items-end sm:col-span-2">
-                          <button
-                            type="submit"
-                            className="rounded-lg bg-[#302C2A] px-4 py-2 font-medium text-white"
-                          >
-                            Complete Return Inspection
-                          </button>
-                        </div>
-                      </form>
-                    )}
-                  </div>
-                ))
-              )}
+    <div className="min-h-screen bg-[#F7F3EE] text-[#302C2A]">
+      <div className="mx-auto flex max-w-[1440px]">
+        <aside className="hidden w-64 shrink-0 flex-col justify-between border-r border-[#E8D9CD] bg-[#FBF8F4] p-5 md:flex">
+          <div>
+            <div className="border-b border-[#E8D9CD] pb-4">
+              <p className="font-editorial text-2xl font-bold tracking-tight text-[#302C2A]">
+                LENSORA.
+              </p>
+              <p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-[#8B7468]">
+                Camera &amp; Gear Studio
+              </p>
             </div>
-          )}
 
-          {tab === 'equipment' && (
-            <div className="mt-8 grid gap-8 lg:grid-cols-12">
-              <div className="space-y-6 lg:col-span-5">
-                <form
-                  onSubmit={handleGearSave}
-                  className="space-y-3 rounded-xl border border-[#E8D9CD] bg-white p-5 text-xs"
-                >
-                  <h3 className="font-editorial text-2xl font-semibold text-[#302C2A]">
-                    {editingId ? 'Edit Equipment' : 'Add Equipment'}
-                  </h3>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      type="text"
-                      placeholder="Item Code (auto if blank)"
-                      value={gearForm.item_code}
-                      onChange={(e) => setGearForm({ ...gearForm, item_code: e.target.value })}
-                      className="rounded-lg border border-[#E8D9CD] px-3 py-2"
-                    />
-                    <input
-                      type="text"
-                      required
-                      placeholder="Equipment Name (e.g. Sony A7 IV)"
-                      value={gearForm.name}
-                      onChange={(e) => setGearForm({ ...gearForm, name: e.target.value })}
-                      className="rounded-lg border border-[#E8D9CD] px-3 py-2"
-                    />
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      type="text"
-                      required
-                      placeholder="Brand (Sony, Canon...)"
-                      value={gearForm.brand}
-                      onChange={(e) => setGearForm({ ...gearForm, brand: e.target.value })}
-                      className="rounded-lg border border-[#E8D9CD] px-3 py-2"
-                    />
-                    <select
-                      value={gearForm.category}
-                      onChange={(e) => setGearForm({ ...gearForm, category: e.target.value })}
-                      className="rounded-lg border border-[#E8D9CD] bg-white px-3 py-2"
-                    >
-                      <option>Mirrorless Cameras</option>
-                      <option>DSLR Cameras</option>
-                      <option>Film Cameras</option>
-                      <option>Camera Lenses</option>
-                      <option>Action Cameras</option>
-                      <option>Lighting Equipment</option>
-                      <option>Tripods</option>
-                      <option>Camera Accessories</option>
-                    </select>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      type="number"
-                      required
-                      placeholder="Daily Rate (₱)"
-                      value={gearForm.daily_rate}
-                      onChange={(e) => setGearForm({ ...gearForm, daily_rate: e.target.value })}
-                      className="rounded-lg border border-[#E8D9CD] px-3 py-2"
-                    />
-                    <input
-                      type="number"
-                      required
-                      placeholder="Security Deposit (₱)"
-                      value={gearForm.security_deposit}
-                      onChange={(e) =>
-                        setGearForm({ ...gearForm, security_deposit: e.target.value })
-                      }
-                      className="rounded-lg border border-[#E8D9CD] px-3 py-2"
-                    />
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input
-                      type="number"
-                      min={1}
-                      required
-                      placeholder="Total Qty"
-                      value={gearForm.total_quantity}
-                      onChange={(e) =>
-                        setGearForm({ ...gearForm, total_quantity: e.target.value })
-                      }
-                      className="rounded-lg border border-[#E8D9CD] px-3 py-2"
-                    />
-                    <input
-                      type="number"
-                      min={0}
-                      required
-                      placeholder="Available Qty"
-                      value={gearForm.available_quantity}
-                      onChange={(e) =>
-                        setGearForm({ ...gearForm, available_quantity: e.target.value })
-                      }
-                      className="rounded-lg border border-[#E8D9CD] px-3 py-2"
-                    />
-                  </div>
-                  <input
-                    type="url"
-                    placeholder="Image URL (https://...)"
-                    value={gearForm.image_url}
-                    onChange={(e) => setGearForm({ ...gearForm, image_url: e.target.value })}
-                    className="w-full rounded-lg border border-[#E8D9CD] px-3 py-2"
-                  />
-                  <textarea
-                    rows={2}
-                    placeholder="Description..."
-                    value={gearForm.description}
-                    onChange={(e) => setGearForm({ ...gearForm, description: e.target.value })}
-                    className="w-full rounded-lg border border-[#E8D9CD] px-3 py-2"
-                  />
-                  <div className="flex gap-2">
-                    <button
-                      type="submit"
-                      className="rounded-lg bg-[#302C2A] px-4 py-2 font-medium text-white"
-                    >
-                      {editingId ? 'Save Changes' : 'Create Gear'}
-                    </button>
-                    {editingId && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditingId(null);
-                          setGearForm(EMPTY_GEAR);
-                        }}
-                        className="rounded-lg border border-[#E8D9CD] px-3 py-2"
-                      >
-                        Cancel
-                      </button>
-                    )}
-                  </div>
-                </form>
-
-                <form
-                  onSubmit={handleShotAdd}
-                  className="space-y-3 rounded-xl border border-[#E8D9CD] bg-white p-5 text-xs"
-                >
-                  <h4 className="font-editorial text-xl font-semibold text-[#302C2A]">
-                    Add &ldquo;Shot on This Camera&rdquo; Sample
-                  </h4>
-                  <select
-                    value={shotForm.equipment_id}
-                    onChange={(e) => setShotForm({ ...shotForm, equipment_id: e.target.value })}
-                    className="w-full rounded-lg border border-[#E8D9CD] bg-white px-3 py-2"
-                  >
-                    {equipment.map((item) => (
-                      <option key={item.id} value={item.id}>
-                        {item.name}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="url"
-                    required
-                    placeholder="Sample Photo URL"
-                    value={shotForm.image_url}
-                    onChange={(e) => setShotForm({ ...shotForm, image_url: e.target.value })}
-                    className="w-full rounded-lg border border-[#E8D9CD] px-3 py-2"
-                  />
-                  <input
-                    type="text"
-                    placeholder="Caption (e.g. Golden hour portrait at 85mm f/1.4)"
-                    value={shotForm.caption}
-                    onChange={(e) => setShotForm({ ...shotForm, caption: e.target.value })}
-                    className="w-full rounded-lg border border-[#E8D9CD] px-3 py-2"
-                  />
+            <nav className="mt-5 space-y-1 text-xs font-medium">
+              {NAV_ITEMS.map((item) => {
+                const active = section === item.key;
+                return (
                   <button
-                    type="submit"
-                    className="rounded-lg bg-[#51443C] px-4 py-2 font-medium text-white"
+                    key={item.key}
+                    type="button"
+                    onClick={() => setSection(item.key)}
+                    className={`flex w-full items-center justify-between rounded-xl px-3.5 py-2.5 text-left transition ${
+                      active
+                        ? 'bg-[#302C2A] text-white'
+                        : 'text-[#51443C] hover:bg-[#F1E9E0] hover:text-[#302C2A]'
+                    }`}
                   >
-                    Add Sample Shot
+                    <span>{item.label}</span>
                   </button>
-                </form>
-              </div>
+                );
+              })}
+            </nav>
+          </div>
 
-              <div className="space-y-3 lg:col-span-7">
-                {equipment.map((item) => (
-                  <div
-                    key={item.id}
-                    className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[#E8D9CD] bg-white p-4"
-                  >
-                    <div>
-                      <p className="text-xs text-[#8B7468]">
-                        {item.item_code ? `${item.item_code} · ` : ''}
-                        {item.brand} · {item.category} · {item.status}
-                      </p>
-                      <h4 className="font-editorial text-xl font-semibold text-[#302C2A]">
-                        {item.name}
-                      </h4>
-                      <p className="text-xs text-[#51443C]">
-                        ₱{Number(item.daily_rate).toLocaleString()}/day · {item.available_quantity}/
-                        {item.total_quantity} available
-                      </p>
-                    </div>
-                    <div className="flex gap-2 text-xs">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditingId(item.id);
-                          setGearForm({
-                            item_code: item.item_code || '',
-                            name: item.name || '',
-                            brand: item.brand || '',
-                            category: item.category || 'Mirrorless Cameras',
-                            description: item.description || '',
-                            sensor_info: item.sensor_info || '',
-                            resolution: item.resolution || '',
-                            lens_compatibility: item.lens_compatibility || '',
-                            included_accessories: item.included_accessories || '',
-                            daily_rate: item.daily_rate ?? '',
-                            security_deposit: item.security_deposit ?? '',
-                            total_quantity: item.total_quantity ?? 1,
-                            available_quantity: item.available_quantity ?? 1,
-                            equipment_condition: item.equipment_condition || 'Excellent',
-                            status: item.status || 'Available',
-                            image_url: item.image_url || '',
-                          });
-                        }}
-                        className="rounded-lg border border-[#E8D9CD] px-3 py-1.5 font-medium text-[#51443C]"
-                      >
-                        Edit
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleGearDelete(item.id)}
-                        className="rounded-lg bg-[#D7B8AE]/60 px-3 py-1.5 font-medium text-[#302C2A]"
-                      >
-                        Delete
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
+          <div className="rounded-xl border border-[#E8D9CD] bg-white p-3.5 text-xs">
+            <p className="font-semibold text-[#302C2A]">LENSORA Studio Admin</p>
+            <p className="text-[11px] text-[#8B7468]">admin@lensora.com</p>
+          </div>
+        </aside>
+
+        <main className="min-w-0 flex-1 px-4 py-6 sm:px-8">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="relative min-w-[240px] max-w-md flex-1">
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search equipment, bookings, or item code..."
+                className="w-full rounded-full border border-[#E8D9CD] bg-white px-4 py-2 text-xs text-[#302C2A] placeholder:text-[#8B7468] focus:border-[#302C2A] focus:outline-none"
+              />
             </div>
-          )}
 
-          {tab === 'logs' && (
-            <div className="mt-8 space-y-2">
-              {logs.map((log) => (
-                <div
-                  key={log.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E8D9CD] bg-white px-4 py-3 text-xs"
+            <div className="flex flex-wrap gap-1.5 md:hidden">
+              {NAV_ITEMS.map((item) => (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => setSection(item.key)}
+                  className={`rounded-lg px-2.5 py-1.5 text-[11px] font-medium ${
+                    section === item.key
+                      ? 'bg-[#302C2A] text-white'
+                      : 'border border-[#E8D9CD] bg-white text-[#51443C]'
+                  }`}
                 >
-                  <div>
-                    <span className="font-semibold text-[#302C2A]">{log.action}</span>
-                    <span className="ml-2 text-[#51443C]">{log.description}</span>
-                  </div>
-                  <span className="text-[#8B7468]">
-                    {log.admin_name || 'System'} · {formatDateTime(log.created_at)}
-                  </span>
-                </div>
+                  {item.label}
+                </button>
               ))}
             </div>
+          </div>
+
+          {message && (
+            <div className="mt-4 rounded-xl border border-[#E8D9CD] bg-[#F1E9E0] px-4 py-2.5 text-xs font-medium text-[#302C2A]">
+              {message}
+            </div>
           )}
-        </>
-      )}
-    </section>
+          {error && (
+            <div className="mt-4 rounded-xl bg-[#D7B8AE]/60 px-4 py-2.5 text-xs font-medium text-[#302C2A]">
+              {error}
+            </div>
+          )}
+
+          {loading ? (
+            <div className="mt-6 rounded-2xl border border-[#E8D9CD] bg-white p-10 text-center text-sm text-[#8B7468]">
+              Loading LENSORA studio workspace...
+            </div>
+          ) : (
+            <>
+              {section === 'dashboard' && (
+                <AdminOverview
+                  stats={stats}
+                  categoryBreakdown={categoryBreakdown}
+                  lowAvailabilityGear={lowAvailabilityGear}
+                  bookings={bookings}
+                  popularGear={popularGear}
+                  onNavigate={setSection}
+                />
+              )}
+
+              {section === 'rentals' && (
+                <div className="mt-6">
+                  <div className="mb-2">
+                    <h2 className="font-editorial text-3xl font-semibold">Rentals Management</h2>
+                    <p className="text-xs text-[#8B7468]">Admin Studio · Rentals</p>
+                  </div>
+                  <AdminBookingsTab
+                    bookings={bookings}
+                    inspectingId={inspectingId}
+                    returnForm={returnForm}
+                    setReturnForm={setReturnForm}
+                    onStatusChange={handleStatusChange}
+                    onMarkPaid={handleMarkPaid}
+                    onOpenReturnInspector={openReturnInspector}
+                    onReturnSubmit={handleReturnSubmit}
+                  />
+                </div>
+              )}
+
+              {section === 'returns' && (
+                <div className="mt-6">
+                  <div className="mb-2">
+                    <h2 className="font-editorial text-3xl font-semibold">Returns Management</h2>
+                    <p className="text-xs text-[#8B7468]">Admin Studio · Returns &amp; Deposits</p>
+                  </div>
+                  <AdminBookingsTab
+                    bookings={returnBookings}
+                    inspectingId={inspectingId}
+                    returnForm={returnForm}
+                    setReturnForm={setReturnForm}
+                    onStatusChange={handleStatusChange}
+                    onMarkPaid={handleMarkPaid}
+                    onOpenReturnInspector={openReturnInspector}
+                    onReturnSubmit={handleReturnSubmit}
+                  />
+                </div>
+              )}
+
+              {section === 'payments' && (
+                <AdminPaymentsTab bookings={bookings} onMarkPaid={handleMarkPaid} />
+              )}
+
+              {section === 'equipment' && (
+                <AdminEquipmentTab
+                  section={section}
+                  categories={CATEGORIES}
+                  conditions={CONDITIONS}
+                  statuses={STATUSES}
+                  equipment={equipment}
+                  paginatedEquipment={paginatedEquipment}
+                  filteredCount={filteredEquipment.length}
+                  safePage={safePage}
+                  totalPages={totalPages}
+                  searchQuery={searchQuery}
+                  setSearchQuery={setSearchQuery}
+                  categoryFilter={categoryFilter}
+                  setCategoryFilter={setCategoryFilter}
+                  statusFilter={statusFilter}
+                  setStatusFilter={setStatusFilter}
+                  sortBy={sortBy}
+                  setSortBy={setSortBy}
+                  setCurrentPage={setCurrentPage}
+                  gearForm={gearForm}
+                  setGearForm={setGearForm}
+                  editingId={editingId}
+                  selectedFile={selectedFile}
+                  localPreviewUrl={localPreviewUrl}
+                  uploadError={uploadError}
+                  uploadingImage={uploadingImage}
+                  shotForm={shotForm}
+                  setShotForm={setShotForm}
+                  onResetEditor={resetGearEditor}
+                  onBeginEdit={beginEditGear}
+                  onFileInputChange={handleFileInputChange}
+                  onRemoveImage={handleRemoveImage}
+                  onGearSave={handleGearSave}
+                  onShotAdd={handleShotAdd}
+                  onOpenDetails={openEquipmentDetails}
+                  onRequestDelete={setDeleteTarget}
+                />
+              )}
+
+              {section === 'inventory' && (
+                <AdminInventoryTab
+                  categories={CATEGORIES}
+                  statuses={STATUSES}
+                  equipment={equipment}
+                  searchQuery={searchQuery}
+                  setSearchQuery={setSearchQuery}
+                  categoryFilter={categoryFilter}
+                  setCategoryFilter={setCategoryFilter}
+                  statusFilter={statusFilter}
+                  setStatusFilter={setStatusFilter}
+                  onManageInventory={() => setSection('equipment')}
+                  onSelectEquipment={(item) => beginEditGear(item)}
+                />
+              )}
+
+              {section === 'customers' && <AdminCustomersTab customers={customers} />}
+
+              {section === 'logs' && <AdminLogsTab logs={logs} />}
+            </>
+          )}
+        </main>
+      </div>
+
+      <EquipmentDetailModal
+        isOpen={detailModalOpen}
+        loading={detailLoading}
+        data={detailData}
+        onClose={() => {
+          setDetailModalOpen(false);
+          setDetailData(null);
+        }}
+      />
+
+      <ConfirmDeleteModal
+        target={deleteTarget}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={confirmGearDelete}
+      />
+    </div>
   );
 }

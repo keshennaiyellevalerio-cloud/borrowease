@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { apiRequest } from '../services/api';
+import { apiRequest, resolveMediaUrl } from '../services/api';
 
 const FIXED_TIME_SLOTS = [
   { value: '08:00', label: '8:00 AM' },
@@ -115,9 +115,17 @@ export default function GearModal({
 
   const tomorrow = useMemo(() => new Date(Date.now() + 24 * 60 * 60 * 1000), []);
   const threeDaysLater = useMemo(() => new Date(Date.now() + 3 * 24 * 60 * 60 * 1000), []);
+
+  const safeShippingRates = useMemo(() => {
+    if (Array.isArray(shippingRates)) return shippingRates;
+    if (Array.isArray(shippingRates?.rates)) return shippingRates.rates;
+    if (Array.isArray(shippingRates?.shipping_rates)) return shippingRates.shipping_rates;
+    return [];
+  }, [shippingRates]);
+
   const deliveryOptions = useMemo(
-    () => shippingRates.filter((r) => Number(r.fee_amount) > 0),
-    [shippingRates]
+    () => safeShippingRates.filter((r) => Number(r.fee_amount) > 0),
+    [safeShippingRates]
   );
 
   const [form, setForm] = useState({
@@ -301,6 +309,11 @@ export default function GearModal({
     year: 'numeric',
   });
 
+  const isUnavailable =
+    Number(details?.available_quantity || 0) <= 0 ||
+    ['Unavailable', 'Maintenance', 'Under Maintenance', 'Inactive'].includes(details?.status) ||
+    Boolean(availability?.unavailable_for_booking);
+
   return (
     <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#302C2A]/60 p-4">
       <div className="max-h-[92vh] w-full max-w-4xl overflow-y-auto rounded-2xl border border-[#E8D9CD] bg-[#F7F3EE] p-6 sm:p-8">
@@ -380,7 +393,7 @@ export default function GearModal({
               <div className="grid gap-4 sm:grid-cols-2">
                 <img
                   src={
-                    details.image_url ||
+                    resolveMediaUrl(details.image_url) ||
                     'https://images.unsplash.com/photo-1516035069371-29a1b244cc32?auto=format&fit=crop&w=900&q=80'
                   }
                   alt={details.name}
@@ -480,7 +493,7 @@ export default function GearModal({
                         className="overflow-hidden rounded-xl border border-[#E8D9CD] bg-white"
                       >
                         <img
-                          src={shot.image_url}
+                          src={resolveMediaUrl(shot.image_url)}
                           alt={shot.caption || shot.photo_type}
                           className="h-32 w-full object-cover"
                         />
@@ -739,14 +752,14 @@ export default function GearModal({
 
                 <button
                   type="submit"
-                  disabled={
-                    submitting ||
-                    details.available_quantity <= 0 ||
-                    details.status !== 'Available'
-                  }
-                  className="w-full rounded-lg bg-[#302C2A] py-2.5 text-xs font-semibold text-white transition hover:bg-[#51443C] disabled:opacity-50"
+                  disabled={submitting || isUnavailable}
+                  className="w-full rounded-xl bg-[#302C2A] py-3 text-xs font-semibold uppercase tracking-wider text-white transition hover:bg-[#51443C] disabled:opacity-50"
                 >
-                  {submitting ? 'Submitting...' : 'Submit Reservation'}
+                  {submitting
+                    ? 'Submitting Reservation...'
+                    : isUnavailable
+                    ? 'Currently Unavailable'
+                    : 'Submit Reservation'}
                 </button>
               </form>
             </div>
