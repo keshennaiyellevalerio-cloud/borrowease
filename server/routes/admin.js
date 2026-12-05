@@ -851,6 +851,139 @@ router.post('/bookings/:id/refund', async (req, res) => {
   }
 });
 
+// ==================== STUDIO CHAT INBOX ====================
+
+// GET /api/admin/chat/threads
+router.get('/chat/threads', async (req, res) => {
+  try {
+    const [threads] = await pool.query(
+      `SELECT
+        u.id AS customer_id,
+        u.full_name AS customer_name,
+        u.email AS customer_email,
+        (SELECT message
+         FROM chat_messages
+         WHERE customer_id = u.id
+         ORDER BY id DESC
+         LIMIT 1) AS last_message,
+        (SELECT created_at
+         FROM chat_messages
+         WHERE customer_id = u.id
+         ORDER BY id DESC
+         LIMIT 1) AS last_message_at,
+        (SELECT COUNT(*)
+         FROM chat_messages
+         WHERE customer_id = u.id AND sender_role = 'customer' AND is_read = 0) AS unread_count
+       FROM users u
+       WHERE EXISTS (
+         SELECT 1 FROM chat_messages m WHERE m.customer_id = u.id
+       )
+       ORDER BY last_message_at DESC, u.id DESC`
+    );
+
+    res.json({
+      threads: threads.map((t) => ({
+        ...t,
+        unread_count: Number(t.unread_count || 0),
+      })),
+    });
+  } catch (err) {
+    console.error('Admin get chat threads error:', err);
+    res.status(500).json({ error: 'Failed to load chat threads' });
+  }
+});
+
+// GET /api/admin/chat/threads/:customerId
+router.get('/chat/threads/:customerId', async (req, res) => {
+  try {
+    const customerId = Number(req.params.customerId);
+    if (!Number.isInteger(customerId) || customerId <= 0) {
+      return res.status(400).json({ error: 'Invalid customer ID' });
+    }
+
+    await pool.query(
+      `UPDATE chat_messages
+       SET is_read = 1
+       WHERE customer_id = ? AND sender_role = 'customer' AND is_read = 0`,
+      [customerId]
+    );
+
+    const [messages] = await pool.query(
+      `SELECT
+        m.id,
+        m.customer_id,
+        m.sender_role,
+        m.sender_name,
+        m.equipment_id,
+        m.message,
+        m.is_read,
+        m.created_at,
+        e.name AS equipment_name
+       FROM chat_messages m
+       LEFT JOIN equipment e ON e.id = m.equipment_id
+       WHERE m.customer_id = ?
+       ORDER BY m.created_at ASC, m.id ASC`,
+      [customerId]
+    );
+
+    res.json({ messages });
+  } catch (err) {
+    console.error('Admin get chat thread messages error:', err);
+    res.status(500).json({ error: 'Failed to load conversation' });
+  }
+});
+
+// POST /api/admin/chat/threads/:customerId
+router.post('/chat/threads/:customerId', async (req, res) => {
+  try {
+    const customerId = Number(req.params.customerId);
+    const cleanMessage = String(req.body?.message || '').trim();
+
+    if (!Number.isInteger(customerId) || customerId <= 0) {
+      return res.status(400).json({ error: 'Invalid customer ID' });
+    }
+    if (!cleanMessage) {
+      return res.status(400).json({ error: 'Please enter a reply message' });
+    }
+
+    const [[customer]] = await pool.query(
+      'SELECT id FROM users WHERE id = ? LIMIT 1',
+      [customerId]
+    );
+    if (!customer) {
+      return res.status(404).json({ error: 'Customer not found' });
+    }
+
+    const [inserted] = await pool.query(
+      `INSERT INTO chat_messages (customer_id, sender_role, sender_name, message, is_read)
+       VALUES (?, 'admin', 'LENSORA Studio', ?, 0)`,
+      [customerId, cleanMessage]
+    );
+
+    const [[created]] = await pool.query(
+      `SELECT
+        m.id,
+        m.customer_id,
+        m.sender_role,
+        m.sender_name,
+        m.equipment_id,
+        m.message,
+        m.is_read,
+        m.created_at,
+        e.name AS equipment_name
+       FROM chat_messages m
+       LEFT JOIN equipment e ON e.id = m.equipment_id
+       WHERE m.id = ?`,
+      [inserted.insertId]
+    );
+
+    res.status(201).json(created);
+  } catch (err) {
+    console.error('Admin send chat reply error:', err);
+    res.status(500).json({ error: 'Failed to send studio reply' });
+  }
+});
+
 // ==================== CUSTOMERS & LOGS ====================
 
 router.get('/customers', async (req, res) => {

@@ -34,6 +34,7 @@ const NAV_ITEMS = [
   { key: 'inventory', label: 'Inventory' },
   { key: 'returns', label: 'Returns' },
   { key: 'payments', label: 'Payments' },
+  { key: 'messages', label: 'Messages' },
   { key: 'customers', label: 'Customers' },
   { key: 'logs', label: 'Activity Logs' },
 ];
@@ -91,6 +92,285 @@ function mapBackendStatusToUi(status, isActive) {
   return 'Available';
 }
 
+function formatMessageTime(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+function AdminMessagesTab({ onUnreadChanged }) {
+  const [threads, setThreads] = useState([]);
+  const [selectedCustomerId, setSelectedCustomerId] = useState(null);
+  const [messages, setMessages] = useState([]);
+  const [replyText, setReplyText] = useState('');
+  const [loadingThreads, setLoadingThreads] = useState(true);
+  const [loadingThread, setLoadingThread] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState('');
+
+  const loadThreads = useCallback(async () => {
+    try {
+      const res = await apiRequest('/admin/chat/threads');
+      const list = Array.isArray(res?.threads) ? res.threads : [];
+      setThreads(list);
+      const totalUnread = list.reduce((sum, t) => sum + Number(t.unread_count || 0), 0);
+      if (onUnreadChanged) onUnreadChanged(totalUnread);
+      setSelectedCustomerId((prev) => {
+        if (prev && list.some((t) => Number(t.customer_id) === Number(prev))) {
+          return prev;
+        }
+        return list[0]?.customer_id ?? null;
+      });
+      setError('');
+    } catch (err) {
+      setError(err.message || 'Failed to load chat threads');
+    } finally {
+      setLoadingThreads(false);
+    }
+  }, [onUnreadChanged]);
+
+  const loadThreadMessages = useCallback(
+    async (customerId) => {
+      if (!customerId) {
+        setMessages([]);
+        return;
+      }
+      setLoadingThread(true);
+      try {
+        const res = await apiRequest(`/admin/chat/threads/${customerId}`);
+        setMessages(Array.isArray(res?.messages) ? res.messages : []);
+        setThreads((prev) => {
+          const updated = prev.map((t) =>
+            Number(t.customer_id) === Number(customerId) ? { ...t, unread_count: 0 } : t
+          );
+          if (onUnreadChanged) {
+            const totalUnread = updated.reduce(
+              (sum, t) => sum + Number(t.unread_count || 0),
+              0
+            );
+            onUnreadChanged(totalUnread);
+          }
+          return updated;
+        });
+        setError('');
+      } catch (err) {
+        setError(err.message || 'Failed to load conversation');
+      } finally {
+        setLoadingThread(false);
+      }
+    },
+    [onUnreadChanged]
+  );
+
+  useEffect(() => {
+    loadThreads();
+    const interval = setInterval(loadThreads, 8000);
+    return () => clearInterval(interval);
+  }, [loadThreads]);
+
+  useEffect(() => {
+    if (selectedCustomerId) {
+      loadThreadMessages(selectedCustomerId);
+    } else {
+      setMessages([]);
+    }
+  }, [selectedCustomerId, loadThreadMessages]);
+
+  async function handleSendReply(e) {
+    e.preventDefault();
+    const clean = replyText.trim();
+    if (!clean || !selectedCustomerId || sending) return;
+    setSending(true);
+    setError('');
+    try {
+      const created = await apiRequest(`/admin/chat/threads/${selectedCustomerId}`, {
+        method: 'POST',
+        body: { message: clean },
+      });
+      setReplyText('');
+      setMessages((prev) => [...prev, created]);
+      await loadThreads();
+    } catch (err) {
+      setError(err.message || 'Failed to send reply');
+    } finally {
+      setSending(false);
+    }
+  }
+
+  const activeThread = threads.find(
+    (t) => Number(t.customer_id) === Number(selectedCustomerId)
+  );
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between">
+        <div>
+          <h2 className="font-editorial text-xl font-semibold text-[#302C2A]">
+            Studio Messages Inbox
+          </h2>
+          <p className="text-xs text-[#8B7468]">
+            Respond to customer rental questions and camera inquiries.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={loadThreads}
+          className="rounded-xl border border-[#E8D9CD] bg-white px-3 py-1.5 text-xs font-medium text-[#302C2A] hover:bg-[#F7F3EE]"
+        >
+          Refresh
+        </button>
+      </div>
+
+      {error && (
+        <div className="rounded-xl border border-[#E5B8AF] bg-[#F9E4E1] px-4 py-2.5 text-xs font-medium text-[#8E3528]">
+          {error}
+        </div>
+      )}
+
+      <div className="grid min-h-[460px] grid-cols-1 overflow-hidden rounded-2xl border border-[#E8D9CD] bg-white md:grid-cols-12">
+        {/* Thread List */}
+        <div className="border-b border-[#E8D9CD] bg-[#FBF8F4] md:col-span-4 md:border-b-0 md:border-r">
+          {loadingThreads ? (
+            <div className="p-6 text-xs text-[#8B7468]">Loading conversations...</div>
+          ) : threads.length === 0 ? (
+            <div className="p-6 text-xs text-[#8B7468]">No customer messages yet.</div>
+          ) : (
+            <div className="divide-y divide-[#E8D9CD]">
+              {threads.map((thread) => {
+                const isSelected = Number(thread.customer_id) === Number(selectedCustomerId);
+                const unread = Number(thread.unread_count || 0);
+                return (
+                  <button
+                    key={thread.customer_id}
+                    type="button"
+                    onClick={() => setSelectedCustomerId(thread.customer_id)}
+                    className={`block w-full p-3.5 text-left transition ${
+                      isSelected ? 'bg-[#302C2A] text-white' : 'hover:bg-[#F1E9E0]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-xs font-semibold">
+                        {thread.customer_name || thread.customer_email || `Customer #${thread.customer_id}`}
+                      </span>
+                      {unread > 0 && (
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                            isSelected
+                              ? 'bg-white text-[#302C2A]'
+                              : 'bg-[#302C2A] text-white'
+                          }`}
+                        >
+                          {unread}
+                        </span>
+                      )}
+                    </div>
+                    <p
+                      className={`mt-1 truncate text-[11px] ${
+                        isSelected ? 'text-[#E8D9CD]' : 'text-[#8B7468]'
+                      }`}
+                    >
+                      {thread.last_message || 'No messages'}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Conversation Pane */}
+        <div className="flex flex-col md:col-span-8">
+          {!selectedCustomerId ? (
+            <div className="flex flex-1 items-center justify-center p-6 text-xs text-[#8B7468]">
+              Select a customer thread to view messages.
+            </div>
+          ) : (
+            <>
+              <div className="border-b border-[#E8D9CD] bg-[#FBF8F4] px-4 py-3">
+                <p className="text-xs font-semibold text-[#302C2A]">
+                  {activeThread?.customer_name || `Customer #${selectedCustomerId}`}
+                </p>
+                {activeThread?.customer_email && (
+                  <p className="text-[11px] text-[#8B7468]">{activeThread.customer_email}</p>
+                )}
+              </div>
+
+              <div className="flex-1 space-y-2.5 overflow-y-auto p-4" style={{ maxHeight: '320px' }}>
+                {loadingThread ? (
+                  <p className="text-xs text-[#8B7468]">Loading messages...</p>
+                ) : messages.length === 0 ? (
+                  <p className="text-xs text-[#8B7468]">No messages in this thread yet.</p>
+                ) : (
+                  messages.map((msg) => {
+                    const isAdmin = msg.sender_role === 'admin';
+                    return (
+                      <div
+                        key={msg.id}
+                        className={`flex flex-col ${
+                          isAdmin ? 'items-end' : 'items-start'
+                        }`}
+                      >
+                        <div
+                          className={`max-w-[80%] rounded-2xl px-3.5 py-2 text-xs ${
+                            isAdmin
+                              ? 'bg-[#302C2A] text-white'
+                              : 'border border-[#E8D9CD] bg-[#F7F3EE] text-[#302C2A]'
+                          }`}
+                        >
+                          {msg.equipment_name && (
+                            <p
+                              className={`mb-1 text-[10px] font-semibold uppercase tracking-wider ${
+                                isAdmin ? 'text-[#E8D9CD]' : 'text-[#8B7468]'
+                              }`}
+                            >
+                              Gear: {msg.equipment_name}
+                            </p>
+                          )}
+                          <p className="whitespace-pre-wrap">{msg.message}</p>
+                        </div>
+                        <span className="mt-1 text-[10px] text-[#8B7468]">
+                          {msg.sender_name || (isAdmin ? 'LENSORA Studio' : 'Customer')} ·{' '}
+                          {formatMessageTime(msg.created_at)}
+                        </span>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              <form
+                onSubmit={handleSendReply}
+                className="flex items-center gap-2 border-t border-[#E8D9CD] bg-[#FBF8F4] p-3"
+              >
+                <input
+                  type="text"
+                  value={replyText}
+                  onChange={(e) => setReplyText(e.target.value)}
+                  placeholder="Write a reply from LENSORA Studio..."
+                  className="flex-1 rounded-xl border border-[#E8D9CD] bg-white px-3 py-2 text-xs text-[#302C2A] focus:border-[#302C2A] focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={sending || !replyText.trim()}
+                  className="rounded-xl bg-[#302C2A] px-4 py-2 text-xs font-semibold text-white hover:bg-[#51443C] disabled:opacity-50"
+                >
+                  {sending ? 'Sending...' : 'Send'}
+                </button>
+              </form>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function AdminDashboard({ currentUser, onEquipmentMutated }) {
   const [activeTab, setActiveTab] = useState('overview');
   const [overview, setOverview] = useState(null);
@@ -98,6 +378,7 @@ export default function AdminDashboard({ currentUser, onEquipmentMutated }) {
   const [bookings, setBookings] = useState([]);
   const [customers, setCustomers] = useState([]);
   const [logs, setLogs] = useState([]);
+  const [unreadMessages, setUnreadMessages] = useState(0);
   const [loading, setLoading] = useState(true);
   const [banner, setBanner] = useState({ type: '', text: '' });
 
@@ -144,18 +425,23 @@ export default function AdminDashboard({ currentUser, onEquipmentMutated }) {
   const loadAllAdminData = useCallback(async () => {
     setLoading(true);
     try {
-      const [ovRes, eqRes, bkRes, cuRes, lgRes] = await Promise.all([
+      const [ovRes, eqRes, bkRes, cuRes, lgRes, chatRes] = await Promise.all([
         apiRequest('/admin/overview'),
         apiRequest('/admin/equipment'),
         apiRequest('/admin/bookings'),
         apiRequest('/admin/customers'),
         apiRequest('/admin/activity-logs'),
+        apiRequest('/admin/chat/threads').catch(() => ({ threads: [] })),
       ]);
       setOverview(ovRes);
       setEquipment(Array.isArray(eqRes) ? eqRes : []);
       setBookings(Array.isArray(bkRes) ? bkRes : []);
       setCustomers(Array.isArray(cuRes) ? cuRes : []);
       setLogs(Array.isArray(lgRes) ? lgRes : []);
+      const threads = Array.isArray(chatRes?.threads) ? chatRes.threads : [];
+      setUnreadMessages(
+        threads.reduce((sum, t) => sum + Number(t.unread_count || 0), 0)
+      );
     } catch (err) {
       setBanner({ type: 'error', text: err.message || 'Failed to load admin data' });
     } finally {
@@ -572,13 +858,24 @@ export default function AdminDashboard({ currentUser, onEquipmentMutated }) {
                   type="button"
                   aria-current={isSelected ? 'page' : undefined}
                   onClick={() => setActiveTab(item.key)}
-                  className={`shrink-0 rounded-xl px-3.5 py-2 text-left text-xs font-medium transition focus:outline-none focus-visible:ring-2 focus-visible:ring-[#302C2A] ${
+                  className={`flex shrink-0 items-center justify-between gap-2 rounded-xl px-3.5 py-2 text-left text-xs font-medium transition focus:outline-none focus-visible:ring-2 focus-visible:ring-[#302C2A] ${
                     isSelected
                       ? 'bg-[#302C2A] font-semibold text-white'
                       : 'text-[#51443C] hover:bg-[#ECE6DF] hover:text-[#302C2A]'
                   }`}
                 >
-                  {item.label}
+                  <span>{item.label}</span>
+                  {item.key === 'messages' && unreadMessages > 0 && (
+                    <span
+                      className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+                        isSelected
+                          ? 'bg-white text-[#302C2A]'
+                          : 'bg-[#302C2A] text-white'
+                      }`}
+                    >
+                      {unreadMessages}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -725,6 +1022,10 @@ export default function AdminDashboard({ currentUser, onEquipmentMutated }) {
                   onMarkPaid={handleMarkPaid}
                   onRefundDeposit={handleRefundDeposit}
                 />
+              )}
+
+              {activeTab === 'messages' && (
+                <AdminMessagesTab onUnreadChanged={setUnreadMessages} />
               )}
 
               {activeTab === 'customers' && <AdminCustomersTab customers={customers} />}

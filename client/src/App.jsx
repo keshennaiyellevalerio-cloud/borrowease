@@ -13,6 +13,7 @@ import CustomerPortal from './components/CustomerPortal';
 import AuthModal from './components/AuthModal';
 import AdminDashboard from './components/AdminDashboard';
 import StudioFooter from './components/StudioFooter';
+import StudioChatWidget from './components/StudioChatWidget';
 
 export default function App() {
   const [token, setToken] = useState(() => getStoredToken());
@@ -22,6 +23,7 @@ export default function App() {
   // Auth modal
   const [authOpen, setAuthOpen] = useState(false);
   const [resumeBookingAfterAuth, setResumeBookingAfterAuth] = useState(false);
+  const [openChatAfterAuth, setOpenChatAfterAuth] = useState(false);
 
   // Catalog & filters
   const [gearList, setGearList] = useState([]);
@@ -40,6 +42,10 @@ export default function App() {
   const [selectedGearId, setSelectedGearId] = useState(null);
   const [shippingRates, setShippingRates] = useState([]);
   const [customerRefreshKey, setCustomerRefreshKey] = useState(0);
+
+  // Studio chat widget state
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatContextGear, setChatContextGear] = useState(null);
 
   useEffect(() => {
     apiRequest('/shipping-rates')
@@ -97,6 +103,7 @@ export default function App() {
   async function handleToggleWishlist(equipmentId) {
     if (!currentUser) {
       setResumeBookingAfterAuth(false);
+      setOpenChatAfterAuth(false);
       setAuthOpen(true);
       return;
     }
@@ -120,17 +127,42 @@ export default function App() {
     }
   }
 
+  function handleAskStudio(gearItem) {
+    if (!gearItem?.id) return;
+    setChatContextGear({
+      id: gearItem.id,
+      name: gearItem.brand ? `${gearItem.brand} ${gearItem.name}` : gearItem.name,
+    });
+    setSelectedGearId(null);
+    if (!currentUser) {
+      setResumeBookingAfterAuth(false);
+      setOpenChatAfterAuth(true);
+      setAuthOpen(true);
+      return;
+    }
+    setChatOpen(true);
+  }
+
   function handleLogout() {
     clearAuthSession();
     setToken('');
     setCurrentUser(null);
     setWishlistItems([]);
+    setChatOpen(false);
+    setChatContextGear(null);
     setActiveView('catalog');
   }
 
   function handleAuthSuccess(user) {
     setToken(getStoredToken());
     setCurrentUser(user);
+    if (openChatAfterAuth) {
+      setOpenChatAfterAuth(false);
+      if (user.role === 'customer') {
+        setChatOpen(true);
+      }
+      return;
+    }
     if (resumeBookingAfterAuth) {
       setResumeBookingAfterAuth(false);
     } else if (user.role === 'admin') {
@@ -148,6 +180,7 @@ export default function App() {
         setActiveView={setActiveView}
         onOpenAuth={() => {
           setResumeBookingAfterAuth(false);
+          setOpenChatAfterAuth(false);
           setAuthOpen(true);
         }}
         onLogout={handleLogout}
@@ -205,14 +238,29 @@ export default function App() {
           selectedGearId ? Number(togglingWishlistId) === Number(selectedGearId) : false
         }
         onToggleWishlist={handleToggleWishlist}
+        onAskStudio={handleAskStudio}
         onClose={() => setSelectedGearId(null)}
         onRequireAuth={() => {
           setResumeBookingAfterAuth(true);
+          setOpenChatAfterAuth(false);
           setAuthOpen(true);
         }}
         onBookingCreated={() => {
           setCustomerRefreshKey((k) => k + 1);
           setCatalogVersion((v) => v + 1);
+        }}
+      />
+
+      <StudioChatWidget
+        currentUser={currentUser}
+        isOpen={chatOpen}
+        onToggleOpen={setChatOpen}
+        contextGear={chatContextGear}
+        onClearContextGear={() => setChatContextGear(null)}
+        onRequireAuth={() => {
+          setResumeBookingAfterAuth(false);
+          setOpenChatAfterAuth(true);
+          setAuthOpen(true);
         }}
       />
 
@@ -222,6 +270,7 @@ export default function App() {
         onClose={() => {
           setAuthOpen(false);
           setResumeBookingAfterAuth(false);
+          setOpenChatAfterAuth(false);
         }}
         onAuthSuccess={handleAuthSuccess}
       />

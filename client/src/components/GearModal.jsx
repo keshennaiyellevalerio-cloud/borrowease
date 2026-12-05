@@ -142,6 +142,7 @@ export default function GearModal({
   isWishlisted = false,
   togglingWishlist = false,
   onToggleWishlist,
+  onAskStudio,
   onClose,
   onRequireAuth,
   onBookingCreated,
@@ -392,6 +393,22 @@ export default function GearModal({
           </div>
 
           <div className="flex items-center gap-2">
+            {(!currentUser || currentUser.role === 'customer') && onAskStudio && (
+              <button
+                type="button"
+                onClick={() =>
+                  onAskStudio({
+                    id: gear.id || gearId,
+                    brand: gear.brand,
+                    name: gear.name || 'Camera',
+                  })
+                }
+                className="rounded-xl border border-[#E8D9CD] bg-white px-3 py-1.5 text-xs font-semibold text-[#302C2A] transition hover:bg-[#F1E9E0]"
+              >
+                Ask Studio
+              </button>
+            )}
+
             {(!currentUser || currentUser.role === 'customer') && onToggleWishlist && (
               <button
                 type="button"

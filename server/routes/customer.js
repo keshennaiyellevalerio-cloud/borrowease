@@ -236,4 +236,89 @@ router.post('/reviews', authenticateToken, async (req, res) => {
   }
 });
 
+// GET /api/customer/chat (Load customer's conversation with LENSORA Studio & mark admin messages read)
+router.get('/chat', authenticateToken, async (req, res) => {
+  try {
+    const customerId = req.user.id;
+
+    await pool.query(
+      `UPDATE chat_messages
+       SET is_read = 1
+       WHERE customer_id = ? AND sender_role = 'admin' AND is_read = 0`,
+      [customerId]
+    );
+
+    const [messages] = await pool.query(
+      `SELECT
+        m.id,
+        m.customer_id,
+        m.sender_role,
+        m.sender_name,
+        m.equipment_id,
+        m.message,
+        m.is_read,
+        m.created_at,
+        e.name AS equipment_name
+       FROM chat_messages m
+       LEFT JOIN equipment e ON e.id = m.equipment_id
+       WHERE m.customer_id = ?
+       ORDER BY m.created_at ASC, m.id ASC`,
+      [customerId]
+    );
+
+    res.json({ messages });
+  } catch (err) {
+    console.error('Get customer chat error:', err);
+    res.status(500).json({ error: 'Failed to load chat messages' });
+  }
+});
+
+// POST /api/customer/chat (Send a message to LENSORA Studio)
+router.post('/chat', authenticateToken, async (req, res) => {
+  try {
+    const cleanMessage = String(req.body?.message || '').trim();
+    const rawEquipmentId = req.body?.equipment_id ? Number(req.body.equipment_id) : null;
+    const equipmentId =
+      Number.isInteger(rawEquipmentId) && rawEquipmentId > 0 ? rawEquipmentId : null;
+
+    if (!cleanMessage) {
+      return res.status(400).json({ error: 'Please enter a message' });
+    }
+
+    const [[userRow]] = await pool.query(
+      'SELECT full_name, email FROM users WHERE id = ? LIMIT 1',
+      [req.user.id]
+    );
+    const senderName = userRow?.full_name || userRow?.email || req.user.email || 'Customer';
+
+    const [inserted] = await pool.query(
+      `INSERT INTO chat_messages (customer_id, sender_role, sender_name, equipment_id, message, is_read)
+       VALUES (?, 'customer', ?, ?, ?, 0)`,
+      [req.user.id, senderName, equipmentId, cleanMessage]
+    );
+
+    const [[created]] = await pool.query(
+      `SELECT
+        m.id,
+        m.customer_id,
+        m.sender_role,
+        m.sender_name,
+        m.equipment_id,
+        m.message,
+        m.is_read,
+        m.created_at,
+        e.name AS equipment_name
+       FROM chat_messages m
+       LEFT JOIN equipment e ON e.id = m.equipment_id
+       WHERE m.id = ?`,
+      [inserted.insertId]
+    );
+
+    res.status(201).json(created);
+  } catch (err) {
+    console.error('Send customer chat error:', err);
+    res.status(500).json({ error: 'Failed to send message' });
+  }
+});
+
 module.exports = router;
