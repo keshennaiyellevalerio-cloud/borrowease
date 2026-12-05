@@ -253,6 +253,18 @@ export default function GearModal({
     Number(gear.available_quantity || 0) <= 0 ||
     ['Inactive', 'Unavailable', 'Under Maintenance', 'Damaged'].includes(gear.status);
 
+  const specRows = [
+    { label: 'Condition', value: gear.equipment_condition },
+    { label: 'Sensor', value: gear.sensor_info },
+    { label: 'Resolution', value: gear.resolution },
+    { label: 'Lens Mount', value: gear.lens_compatibility },
+    { label: 'Included', value: gear.included_accessories },
+  ].filter((row) => row.value && String(row.value).trim());
+
+  const hasGearDetails = Boolean(
+    (gear.description && String(gear.description).trim()) || specRows.length > 0
+  );
+
   const sampleShots = Array.isArray(details?.sample_shots)
     ? details.sample_shots.slice(0, 6)
     : Array.isArray(gear?.sample_shots)
@@ -471,8 +483,42 @@ export default function GearModal({
           </div>
         ) : (
           <div className="mt-6 grid gap-6 lg:grid-cols-12">
-            {/* Left Column: Calendar + Shot on This Camera + Renter Reviews */}
+            {/* Left Column: Details & Specs + Calendar + Shot on This Camera + Renter Reviews */}
             <div className="space-y-6 lg:col-span-6">
+              {hasGearDetails && (
+                <div className="rounded-2xl border border-[#E8D9CD] bg-white p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold text-[#302C2A]">
+                      Overview &amp; Specifications
+                    </h3>
+                    {gear.status && (
+                      <span className="rounded-full bg-[#FBF8F4] px-2.5 py-0.5 text-[11px] font-medium text-[#51443C] ring-1 ring-[#E8D9CD]">
+                        {gear.status}
+                      </span>
+                    )}
+                  </div>
+
+                  {gear.description && String(gear.description).trim() && (
+                    <p className="mt-2 text-xs leading-relaxed text-[#51443C]">
+                      {gear.description}
+                    </p>
+                  )}
+
+                  {specRows.length > 0 && (
+                    <dl className="mt-3 grid grid-cols-1 gap-x-4 gap-y-2 border-t border-[#F1E9E0] pt-3 text-xs sm:grid-cols-2">
+                      {specRows.map((row) => (
+                        <div key={row.label} className="min-w-0">
+                          <dt className="text-[10px] font-semibold uppercase tracking-wider text-[#8B7468]">
+                            {row.label}
+                          </dt>
+                          <dd className="mt-0.5 text-[#302C2A]">{row.value}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                  )}
+                </div>
+              )}
+
               <div className="rounded-2xl border border-[#E8D9CD] bg-white p-4">
                 <div className="flex items-center justify-between gap-2">
                   <div>
