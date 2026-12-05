@@ -14,6 +14,14 @@ const pool = mysql.createPool({
   waitForConnections: true,
   connectionLimit: 10,
   queueLimit: 0,
+  enableKeepAlive: true,
+  keepAliveInitialDelay: 10000,
 });
+
+if (pool.pool) {
+  pool.pool.on("error", (err) => {
+    console.error("TiDB/MySQL pool error:", err.code || err.message);
+  });
+}
 
 module.exports = pool;

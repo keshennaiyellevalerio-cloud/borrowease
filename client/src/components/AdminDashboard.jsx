@@ -621,6 +621,7 @@ export default function AdminDashboard({ currentUser, onEquipmentMutated }) {
         const uploadRes = await apiRequest('/admin/equipment/upload-image', {
           method: 'POST',
           body: fd,
+          isFormData: true,
         });
         finalImageUrl = uploadRes.image_url;
       } catch (err) {
@@ -647,6 +648,7 @@ export default function AdminDashboard({ currentUser, onEquipmentMutated }) {
         const up = await apiRequest('/admin/equipment/upload-image', {
           method: 'POST',
           body: sfd,
+          isFormData: true,
         });
         uploadedSampleShots.push({
           image_url: up.image_url,
