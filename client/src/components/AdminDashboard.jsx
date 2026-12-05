@@ -23,7 +23,7 @@ const CATEGORIES = [
   'Lenses & Accessories',
 ];
 
-const CONDITIONS = ['Excellent', 'Good', 'Fair', 'Under Maintenance'];
+const CONDITIONS = ['Excellent', 'Good', 'Fair', 'Damaged'];
 const STATUSES = ['Available', 'Rented', 'Maintenance', 'Inactive'];
 const PAGE_SIZE = 8;
 

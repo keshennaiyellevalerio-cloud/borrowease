@@ -48,6 +48,10 @@ app.use('/api/bookings', bookingRoutes);
 app.use('/api/customer', customerRoutes);
 app.use('/api/admin', adminRoutes);
 
-app.listen(PORT, () => {
-  console.log(`LENSORA API running on http://localhost:${PORT}`);
-});
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    console.log(`LENSORA API running on http://localhost:${PORT}`);
+  });
+}
+
+module.exports = app;

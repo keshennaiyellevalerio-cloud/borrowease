@@ -28,6 +28,13 @@ const ALLOWED_EQUIPMENT_STATUSES = new Set([
   'Unavailable',
 ]);
 
+const ALLOWED_EQUIPMENT_CONDITIONS = new Set([
+  'Excellent',
+  'Good',
+  'Fair',
+  'Damaged',
+]);
+
 const ALLOWED_BOOKING_STATUSES = new Set([
   'pending',
   'approved',
@@ -71,6 +78,25 @@ function normalizeEquipmentStatus(rawStatus, fallback = 'Available') {
     'fully rented': 'Rented',
     'out of stock': 'Unavailable',
     inactive: 'Unavailable',
+  };
+
+  return map[val.toLowerCase()] || fallback;
+}
+
+function normalizeEquipmentCondition(rawCondition, fallback = 'Good') {
+  if (!rawCondition) return fallback;
+  const val = String(rawCondition).trim();
+
+  if (ALLOWED_EQUIPMENT_CONDITIONS.has(val)) {
+    return val;
+  }
+
+  const map = {
+    'under maintenance': 'Fair',
+    maintenance: 'Fair',
+    'in maintenance': 'Fair',
+    poor: 'Fair',
+    broken: 'Damaged',
   };
 
   return map[val.toLowerCase()] || fallback;
@@ -380,6 +406,7 @@ router.post('/equipment', async (req, res) => {
 
     const cleanImage = image_url && String(image_url).trim() ? String(image_url).trim() : null;
     const cleanStatus = normalizeEquipmentStatus(status, 'Available');
+    const cleanCondition = normalizeEquipmentCondition(equipment_condition, 'Excellent');
 
     const [result] = await pool.query(
       `INSERT INTO equipment (
@@ -401,7 +428,7 @@ router.post('/equipment', async (req, res) => {
         Number(security_deposit || 0),
         totalQty,
         availQty,
-        equipment_condition,
+        cleanCondition,
         cleanStatus,
         cleanImage,
       ]
@@ -462,7 +489,10 @@ router.put('/equipment/:id', async (req, res) => {
         ? Math.max(0, Math.min(nextTotal, Number(available_quantity)))
         : existing.available_quantity;
     const nextStatus = normalizeEquipmentStatus(status, existing.status);
-    const nextCondition = equipment_condition || existing.equipment_condition;
+    const nextCondition =
+      equipment_condition !== undefined
+        ? normalizeEquipmentCondition(equipment_condition, existing.equipment_condition)
+        : normalizeEquipmentCondition(existing.equipment_condition, 'Good');
     const nextImage =
       image_url !== undefined ? (String(image_url).trim() ? String(image_url).trim() : null) : existing.image_url;
     const nextActive =
